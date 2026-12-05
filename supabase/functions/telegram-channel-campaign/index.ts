@@ -2,6 +2,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { classifyGroupStartMembership } from "../_shared/telegram-group-membership.ts";
 import { hasValidInternalServiceSecret } from "../_shared/internal-service-auth.ts";
 import { settleAfterTelegramMembershipCheck } from "../_shared/telegram-membership-settlement.ts";
+import { notifyTelegramCampaignBudgetPause } from "../_shared/telegram-campaign-notification.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -650,7 +651,15 @@ async function verifySessionMembership(
         return object(settlement);
       },
     );
-    if (instantSettlement) return json(instantSettlement);
+    if (instantSettlement) {
+      await notifyTelegramCampaignBudgetPause(
+        supabase,
+        telegramBotToken,
+        session.task_id,
+        instantSettlement,
+      );
+      return json(instantSettlement);
+    }
     return json(object(data));
   }
 
@@ -679,7 +688,14 @@ async function verifySessionMembership(
     p_membership_status: status.status,
   });
   if (error) throw new Error(error.message);
-  return json(object(data));
+  const settlement = object(data);
+  await notifyTelegramCampaignBudgetPause(
+    supabase,
+    telegramBotToken,
+    session.task_id,
+    settlement,
+  );
+  return json(settlement);
 }
 
 Deno.serve(async (req: Request) => {
@@ -824,6 +840,10 @@ Deno.serve(async (req: Request) => {
       const instructions = text(body.instructions, 1000);
       const retentionHours = Number(body.retention_hours);
       const budgetUsd = Number(body.budget_usd);
+      const advertiserCpcUsd = adminSponsored ? null : Number(body.cpc_usd);
+      const dailyBudgetUsd = adminSponsored || body.daily_budget_usd == null
+        ? null
+        : Number(body.daily_budget_usd);
       const countries = body.country_targeting ?? [];
       const devices = body.device_targeting ?? [];
       const endDate = body.expires_at ? text(body.expires_at, 64) : null;
@@ -832,6 +852,22 @@ Deno.serve(async (req: Request) => {
       }
       if (!Number.isInteger(retentionHours) || !Number.isFinite(budgetUsd) || budgetUsd <= 0) {
         return json({ success: false, error: "A positive budget and whole-hour retention period are required." }, 400);
+      }
+      if (!adminSponsored && (
+        advertiserCpcUsd === null ||
+        !Number.isFinite(advertiserCpcUsd) ||
+        advertiserCpcUsd < 0.005 ||
+        Math.abs(advertiserCpcUsd * 100_000 - Math.round(advertiserCpcUsd * 100_000)) >= 1e-7
+      )) {
+        return json({ success: false, error: "Advertiser CPC must be at least $0.005 with up to five decimal places." }, 400);
+      }
+      if (!adminSponsored && dailyBudgetUsd !== null && (
+        !Number.isFinite(dailyBudgetUsd) ||
+        dailyBudgetUsd <= 0 ||
+        dailyBudgetUsd > budgetUsd ||
+        Math.abs(dailyBudgetUsd * 100_000_000 - Math.round(dailyBudgetUsd * 100_000_000)) >= 1e-6
+      )) {
+        return json({ success: false, error: "Daily budget must be positive, have at most eight decimal places, and not exceed total budget." }, 400);
       }
       if (
         !Array.isArray(countries) || countries.length > 250 ||
@@ -844,6 +880,31 @@ Deno.serve(async (req: Request) => {
         devices.some((device) => !["mobile", "desktop", "tablet"].includes(String(device)))
       ) {
         return json({ success: false, error: "Device targeting contains unsupported options." }, 400);
+      }
+      if (!adminSponsored) {
+        const { data: pricing, error: pricingError } = await supabase.from("platform_settings")
+          .select("telegram_chat_minimum_cpc_usd,telegram_chat_platform_charge_usd,telegram_channel_geography_surcharge_usd")
+          .eq("id", 1)
+          .maybeSingle();
+        if (pricingError) throw new Error("Unable to validate current Telegram campaign pricing.");
+        if (!pricing) throw new Error("Telegram campaign pricing settings are unavailable.");
+        const minimumCpc = Math.max(0.005, Number(pricing.telegram_chat_minimum_cpc_usd));
+        const platformCharge = Number(pricing.telegram_chat_platform_charge_usd);
+        const geographySurcharge = Array.isArray(countries) && countries.length > 0
+          ? Number(pricing.telegram_channel_geography_surcharge_usd)
+          : 0;
+        if (
+          advertiserCpcUsd === null ||
+          advertiserCpcUsd < minimumCpc ||
+          !Number.isFinite(platformCharge) ||
+          platformCharge < 0 ||
+          platformCharge >= advertiserCpcUsd
+        ) {
+          return json({ success: false, error: "Advertiser CPC is below the configured campaign minimum or platform charge." }, 400);
+        }
+        if (dailyBudgetUsd !== null && dailyBudgetUsd < advertiserCpcUsd + geographySurcharge) {
+          return json({ success: false, error: "Daily budget must cover at least one verified completion at the selected CPC." }, 400);
+        }
       }
       let expiresAt: string | null = null;
       if (endDate) {
@@ -872,7 +933,7 @@ Deno.serve(async (req: Request) => {
       if (!chatId) throw new Error("Telegram group or channel could not be verified.");
       const rpcName = adminSponsored
         ? "create_admin_sponsored_telegram_campaign"
-        : campaignType === "group" ? "create_telegram_group_campaign" : "create_telegram_channel_campaign";
+        : campaignType === "group" ? "create_telegram_group_campaign_priced" : "create_telegram_channel_campaign_priced";
       const rpcArgs = adminSponsored ? {
         p_admin_user_id: user.id,
         p_campaign_type: campaignType,
@@ -894,7 +955,10 @@ Deno.serve(async (req: Request) => {
           p_group_chat_id: chatId,
           p_instructions: instructions,
           p_retention_hours: retentionHours,
+          p_retention_required: true,
           p_budget_usd: budgetUsd,
+          p_advertiser_cpc_usd: advertiserCpcUsd,
+          p_daily_budget_usd: dailyBudgetUsd,
           p_country_targeting: countries,
           p_device_targeting: devices,
           p_expires_at: expiresAt,
@@ -906,7 +970,10 @@ Deno.serve(async (req: Request) => {
           p_channel_chat_id: chatId,
           p_instructions: instructions,
           p_retention_hours: retentionHours,
+          p_retention_required: true,
           p_budget_usd: budgetUsd,
+          p_advertiser_cpc_usd: advertiserCpcUsd,
+          p_daily_budget_usd: dailyBudgetUsd,
           p_country_targeting: countries,
           p_device_targeting: devices,
           p_expires_at: expiresAt,

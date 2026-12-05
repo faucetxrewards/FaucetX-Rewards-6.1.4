@@ -11,6 +11,7 @@ import {
   skippedTelegramAdvertiserDraft,
 } from "../src/lib/telegram-advertiser-validation.ts";
 import {
+  telegramAdvertiserCampaignDashboard,
   telegramAdvertiserCampaignList,
   telegramAdvertiserAdminVerificationMessage,
   telegramAdvertiserReviewKeyboard,
@@ -44,6 +45,21 @@ test("campaign wizard validates destination, budget, retention and targeting inp
     value: 12.5,
   });
   assert.match(String(parseTelegramAdvertiserResponse("budget_usd", "NaN")), /positive USD/);
+  assert.deepEqual(parseTelegramAdvertiserResponse("cpc_usd", "0.005"), {
+    key: "cpc_usd",
+    value: 0.005,
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("cpc_usd", "0.00499")), /at least \$0.00500/);
+  assert.match(String(parseTelegramAdvertiserResponse("cpc_usd", "0.005001")), /five decimal places/);
+  assert.deepEqual(parseTelegramAdvertiserResponse("daily_budget_usd", "No Daily Limit"), {
+    key: "daily_budget_usd",
+    value: null,
+  });
+  assert.deepEqual(parseTelegramAdvertiserResponse("daily_budget_usd", "2.50"), {
+    key: "daily_budget_usd",
+    value: 2.5,
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("daily_budget_usd", "0")), /positive daily USD/);
   assert.match(String(parseTelegramAdvertiserResponse("expires_at", "2027-02-31")), /valid future date/);
   assert.match(String(parseTelegramAdvertiserResponse("countries", "none")), /2-letter country codes/);
   assert.match(String(parseTelegramAdvertiserResponse("devices", "none")), /mobile, desktop/);
@@ -98,6 +114,7 @@ test("optional wizard skips save explicit no-retention and unrestricted targetin
   assert.deepEqual(skippedTelegramAdvertiserDraft("countries", { countries: ["US"] }), { countries: [] });
   assert.deepEqual(skippedTelegramAdvertiserDraft("devices", { devices: ["mobile"] }), { devices: [] });
   assert.deepEqual(skippedTelegramAdvertiserDraft("expires_at", { expires_at: "2027-01-01" }), { expires_at: null });
+  assert.deepEqual(skippedTelegramAdvertiserDraft("daily_budget_usd", { daily_budget_usd: 2 }), { daily_budget_usd: null });
   assert.equal(skippedTelegramAdvertiserDraft("title", {}), null);
 });
 
@@ -238,6 +255,48 @@ test("My Ads shows a truthful empty state and escapes campaign details/status", 
   assert.match(list, /<b>Retention:<\/b> 12 hours/);
   assert.match(list, /start=a&amp;b/);
   assert.doesNotMatch(list, /<Promo|<b>Win/);
+});
+
+test("campaign dashboard shows live budget statistics and exactly four management buttons", () => {
+  const dashboard = telegramAdvertiserCampaignDashboard(
+    {
+      task_id: "01234567-89ab-cdef-0123-456789abcdef",
+      campaign_type: "group",
+      budget_usd: 20,
+      reserved_budget_usd: 20,
+      spent_usd: 5,
+      released_usd: 0,
+      daily_budget_usd: 4,
+      pause_reason: "daily_limit",
+      live_pricing: {
+        advertiser_cpc_usd: 0.006,
+        participant_reward_usd: 0.004,
+        platform_charge_usd: 0.002,
+        geography_surcharge_usd: 0.0015,
+      },
+      retention_hours: 24,
+      channel_url: "https://t.me/community",
+    },
+    {
+      id: "01234567-89ab-cdef-0123-456789abcdef",
+      title: "<Community>",
+      status: "paused",
+      created_at: "2026-12-01T10:00:00.000Z",
+      expires_at: null,
+      completed_count: 7,
+    },
+    { today_spent_usd: 4, today_completions: 3, total_completions: 7 },
+  );
+  assert.match(dashboard.text, /&lt;Community&gt;/);
+  assert.match(dashboard.text, /Remaining:<\/b> \$15\.00000/);
+  assert.match(dashboard.text, /Today's spend:<\/b> \$4\.00000/);
+  assert.match(dashboard.text, /Today's verified completions:<\/b> 3 · <b>Total:<\/b> 7/);
+  assert.match(dashboard.text, /daily limit/);
+  assert.equal(dashboard.replyMarkup.inline_keyboard.length, 2);
+  assert.deepEqual(
+    dashboard.replyMarkup.inline_keyboard.flat().map((button) => button.text),
+    ["⏯ Pause / Resume", "✏️ Edit", "💰 Add Funds", "🗑 Delete"],
+  );
 });
 
 test("channel and group wizards collect separate destination requirements", () => {

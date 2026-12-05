@@ -26,6 +26,8 @@ import {
 } from "../lib/telegram-campaign-diagnostics.js";
 import { logger } from "../lib/logger.js";
 import {
+  handleTelegramAdvertiserCampaignCallback,
+  handleTelegramAdvertiserCampaignText,
   handleTelegramAdvertiserWizard,
   handleTelegramAdvertiserWizardCallback,
 } from "../lib/telegram-advertiser-wizard.js";
@@ -239,6 +241,18 @@ async function balanceText(telegramId: number): Promise<string> {
   }
 
   const balance = Number(profile.wallet_balance ?? 0);
+  const { data: advertiser, error: advertiserError } = await supabase
+    .from("advertisers")
+    .select("wallet_balance,status")
+    .eq("user_id", profile.id)
+    .maybeSingle();
+  if (advertiserError) {
+    console.error("Telegram advertiser balance query failed", {
+      advertiserError,
+      profileId: profile.id,
+    });
+    throw new Error("Unable to load Advertising Balance");
+  }
   const rate = Number(settings?.exchange_rate_fcx_usd ?? 0.001);
   const pending = miningSession ? Number(miningSession.total_reward ?? 0) : 0;
   const boost = miningSession ? Number(miningSession.boost_multiplier ?? 1) : null;
@@ -247,6 +261,9 @@ async function balanceText(telegramId: number): Promise<string> {
   return `💰 <b>${name}'s FaucetX Balance</b>\n\n` +
     `🪙 <b>${formatNumber(balance)} FCX</b>\n` +
     `💵 USD value: <b>$${(balance * rate).toFixed(4)}</b>\n` +
+    (advertiser
+      ? `📣 Advertising Balance: <b>$${Number(advertiser.wallet_balance).toFixed(5)} USD</b>${advertiser.status === "active" ? "" : ` · ${escapeHtml(advertiser.status)}`}\n`
+      : "📣 Advertising Balance: <b>Not available</b>\n") +
     `⏳ Pending rewards: <b>${formatNumber(pending)} FCX</b>\n` +
     (boost === null ? "⚡ Mining boost: <b>Not active</b>\n" : `⚡ Mining boost: <b>${boost.toFixed(2)}x</b>\n`) +
     `🕒 Last updated: <b>${formatDate(profile.updated_at)}</b>`;
@@ -590,6 +607,10 @@ router.post("/telegram/webhook", async (req, res) => {
         res.json({ ok: true });
         return;
       }
+      if (await handleTelegramAdvertiserCampaignCallback(callback)) {
+        res.json({ ok: true });
+        return;
+      }
       if (await handleTelegramAdvertiserWizardCallback(callback, requestId)) {
         res.json({ ok: true });
         return;
@@ -629,6 +650,10 @@ router.post("/telegram/webhook", async (req, res) => {
     }
     if (messageText) {
       try {
+        if (await handleTelegramAdvertiserCampaignText(message.chat.id, message.from!.id, messageText)) {
+          res.json({ ok: true });
+          return;
+        }
         if (await handleTelegramAdvertiserWizard(message.chat.id, message.from!.id, messageText, requestId)) {
           res.json({ ok: true });
           return;

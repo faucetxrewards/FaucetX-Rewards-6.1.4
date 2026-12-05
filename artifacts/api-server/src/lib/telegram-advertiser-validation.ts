@@ -2,9 +2,9 @@ type CampaignType = "channel" | "group" | "bot";
 type JsonRecord = Record<string, unknown>;
 
 export const telegramAdvertiserSteps: Record<CampaignType, readonly string[]> = {
-  channel: ["title", "description", "destination_url", "instructions", "retention_hours", "budget_usd", "countries", "devices", "expires_at", "verify_admin", "review"],
-  group: ["title", "description", "destination_url", "group_chat_id", "instructions", "retention_hours", "budget_usd", "countries", "devices", "expires_at", "verify_admin", "review"],
-  bot: ["title", "description", "destination_url", "instructions", "objective", "action_description", "integration_id", "budget_usd", "countries", "devices", "expires_at", "review"],
+  channel: ["title", "description", "destination_url", "instructions", "retention_hours", "budget_usd", "cpc_usd", "daily_budget_usd", "countries", "devices", "expires_at", "verify_admin", "review"],
+  group: ["title", "description", "destination_url", "group_chat_id", "instructions", "retention_hours", "budget_usd", "cpc_usd", "daily_budget_usd", "countries", "devices", "expires_at", "verify_admin", "review"],
+  bot: ["title", "description", "destination_url", "instructions", "objective", "action_description", "integration_id", "budget_usd", "cpc_usd", "daily_budget_usd", "countries", "devices", "expires_at", "review"],
 };
 
 const optionalSkipSteps: Record<string, string> = {
@@ -12,6 +12,7 @@ const optionalSkipSteps: Record<string, string> = {
   g: "countries",
   d: "devices",
   e: "expires_at",
+  l: "daily_budget_usd",
 };
 
 export function telegramAdvertiserSkipCode(step: string): string | null {
@@ -30,16 +31,19 @@ export function parseTelegramAdvertiserSkipCallback(value: string): {
 
 export type TelegramAdvertiserCallback =
   | { wizardId: string; version: number; step: string }
-  | { wizardId: string; version: number; action: "verify" | "submit" | "draft" | "back" | "cancel" | "resume" };
+  | { wizardId: string; version: number; action: "verify" | "submit" | "draft" | "back" | "cancel" | "resume" | "set_daily_budget" };
 
 export function parseTelegramAdvertiserCallback(value: string): TelegramAdvertiserCallback | null {
-  const match = /^adw:([0-9a-f-]{36}):([0-9]{1,12}):([rgde]|verify|submit|draft|back|cancel|resume)$/i.exec(value);
+  const match = /^adw:([0-9a-f-]{36}):([0-9]{1,12}):([rgdel]|verify|submit|draft|back|cancel|resume|setdaily)$/i.exec(value);
   if (!match) return null;
   const version = Number(match[2]);
   if (!Number.isSafeInteger(version)) return null;
   const code = match[3]!.toLowerCase();
   const step = optionalSkipSteps[code];
   if (step) return { wizardId: match[1]!, version, step };
+  if (code === "setdaily") {
+    return { wizardId: match[1]!, version, action: "set_daily_budget" };
+  }
   if (["verify", "submit", "draft", "back", "cancel", "resume"].includes(code)) {
     return {
       wizardId: match[1]!,
@@ -57,6 +61,9 @@ export function skippedTelegramAdvertiserDraft(step: string, draft: JsonRecord):
   if (step === "countries") return { ...draft, countries: [] };
   if (step === "devices") return { ...draft, devices: [] };
   if (step === "expires_at") return { ...draft, expires_at: null };
+  if (step === "daily_budget_usd") {
+    return { ...draft, daily_budget_usd: null };
+  }
   return null;
 }
 
@@ -175,6 +182,23 @@ export function parseTelegramAdvertiserResponse(
   if (step === "budget_usd") {
     const parsed = Number(input);
     return Number.isFinite(parsed) && parsed > 0 ? { key: step, value: parsed } : "Enter a positive USD amount.";
+  }
+  if (step === "cpc_usd") {
+    const parsed = Number(input);
+    return Number.isFinite(parsed) && parsed >= 0.005 &&
+        /^\d+(?:\.\d{1,5})?$/.test(input)
+      ? { key: step, value: parsed }
+      : "Enter a CPC of at least $0.00500 with no more than five decimal places.";
+  }
+  if (step === "daily_budget_usd") {
+    if (["no limit", "no daily limit"].includes(input.toLowerCase())) {
+      return { key: step, value: null };
+    }
+    const parsed = Number(input);
+    return Number.isFinite(parsed) && parsed > 0 &&
+        /^\d+(?:\.\d{1,8})?$/.test(input)
+      ? { key: step, value: parsed }
+      : "Enter a positive daily USD limit or choose No Daily Limit.";
   }
   if (step === "countries") {
     const countries = input.split(",").map((part) => part.trim().toUpperCase());

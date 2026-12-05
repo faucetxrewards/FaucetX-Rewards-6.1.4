@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   normalizePublicTelegramChannel,
   normalizeTelegramGroupTarget,
+  quoteTelegramAdvertiserCampaign,
   quoteTelegramChannelCampaign,
 } from '../src/lib/telegramChannelCampaign.ts';
 import { classifyGroupStartMembership } from '../../../supabase/functions/_shared/telegram-group-membership.ts';
@@ -94,4 +95,30 @@ test('reports budgets below the configured participant minimum as invalid', () =
   const quote = quoteTelegramChannelCampaign(pricing, 0.5, false);
   assert.equal(quote.maxParticipants, 62);
   assert.equal(quote.withinParticipantLimits, false);
+});
+
+test('quotes advertiser CPC, separate Bot pricing, and one geography surcharge', () => {
+  const settings = {
+    telegram_chat_minimum_cpc_usd: 0.005,
+    telegram_chat_platform_charge_usd: 0.001,
+    telegram_bot_minimum_cpc_usd: 0.006,
+    telegram_bot_platform_charge_usd: 0.002,
+    telegram_channel_geography_surcharge_usd: 0.0015,
+    telegram_channel_min_participants: 1,
+    telegram_channel_max_participants: 100_000,
+    exchange_rate_fcx_usd: 0.001,
+  };
+  const quote = quoteTelegramAdvertiserCampaign(settings, 1, true, 'bot', 0.008);
+  assert.equal(quote.minimumCpcUsd, 0.006);
+  assert.equal(quote.advertiserCpcUsd, 0.008);
+  assert.equal(quote.platformChargeUsd, 0.002);
+  assert.equal(quote.participantRewardUsd, 0.006);
+  assert.equal(quote.geographySurchargeUsd, 0.0015);
+  assert.equal(quote.targetedCostUsd, 0.0095);
+  assert.equal(quote.maxParticipants, 105);
+  assert.equal(quote.withinParticipantLimits, true);
+  assert.equal(
+    quoteTelegramAdvertiserCampaign(settings, 1, false, 'bot', 0.005).withinParticipantLimits,
+    false,
+  );
 });
