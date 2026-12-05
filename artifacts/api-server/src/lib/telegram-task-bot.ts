@@ -1,0 +1,1696 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import {
+  editTelegramMessage,
+  getTelegramChatMember,
+  sendTelegramMessage,
+  sendTelegramMessageWithId,
+} from "./telegram-bot.js";
+import { getAdminClient } from "./supabaseAdmin.js";
+import { telegramInternalServiceOptions } from "./telegram-internal-service.js";
+import {
+  eligibleTelegramTasks,
+  escapeTelegramText,
+  parseTaskCallbackData,
+  recentTelegramTaskTargetingContext,
+  taskCallbackData,
+  taskCardText,
+  telegramTaskCategory,
+  telegramTaskUrl,
+  type EligibleTelegramTask,
+  type TelegramTask,
+  type TelegramTaskCampaign,
+  type TelegramTaskCategory,
+  type TelegramTaskTargetingContext,
+} from "./telegram-task-format.js";
+
+type JsonRecord = Record<string, unknown>;
+type AdminClient = SupabaseClient;
+
+class TelegramTaskUnavailableError extends Error {}
+
+type TelegramProfile = {
+  id: string;
+  telegram_id: number;
+  created_at: string;
+  is_banned: boolean;
+};
+
+type BrowseSession = {
+  id: string;
+  user_id: string;
+  telegram_user_id: number;
+  category: TelegramTaskCategory;
+  skipped_task_ids: string[];
+  unavailable_task_ids: string[];
+  current_task_id: string | null;
+  current_task_session_id: string | null;
+  awaiting_task_session_id: string | null;
+  awaiting_input_mode: "code" | null;
+  message_id: number | null;
+  version: number;
+  had_eligible_tasks: boolean;
+  expires_at: string;
+};
+
+type TelegramTaskMessage = {
+  message_id: number;
+  chat: { id: number; type: string };
+  from?: { id: number };
+  text?: string;
+  caption?: string;
+  photo?: Array<{ file_id: string; file_size?: number }>;
+};
+type TelegramTaskCallback = {
+  id: string;
+  from: { id: number };
+  data?: string;
+  message?: TelegramTaskMessage;
+};
+
+const HOME_KEYBOARD = {
+  keyboard: [["💰 Balance", "👥 Referral"], ["💸 Start Earning", "📊 Ads"], ["🏠 Home"]],
+  resize_keyboard: true as const,
+  is_persistent: true as const,
+};
+const EARNING_KEYBOARD = {
+  keyboard: [["📢 Join chats"], ["🤖 Message Bot"], ["🏠 Home"]],
+  resize_keyboard: true as const,
+  is_persistent: true as const,
+};
+const REPORT_REASONS = [
+  { code: "broken_link", label: "Broken link" },
+  { code: "misleading_task", label: "Misleading task" },
+  { code: "inappropriate_content", label: "Inappropriate content" },
+  { code: "other", label: "Other" },
+] as const;
+function object(value: unknown): JsonRecord {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : {};
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function asBrowseSession(value: unknown): BrowseSession | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const row = value as Partial<BrowseSession>;
+  if (
+    typeof row.id !== "string" ||
+    typeof row.user_id !== "string" ||
+    typeof row.telegram_user_id !== "number" ||
+    (row.category !== "join_chat" && row.category !== "message_bot")
+  )
+    return null;
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    telegram_user_id: row.telegram_user_id,
+    category: row.category,
+    skipped_task_ids: Array.isArray(row.skipped_task_ids)
+      ? row.skipped_task_ids
+      : [],
+    unavailable_task_ids: Array.isArray(row.unavailable_task_ids)
+      ? row.unavailable_task_ids
+      : [],
+    current_task_id:
+      typeof row.current_task_id === "string" ? row.current_task_id : null,
+    current_task_session_id:
+      typeof row.current_task_session_id === "string"
+        ? row.current_task_session_id
+        : null,
+    awaiting_task_session_id:
+      typeof row.awaiting_task_session_id === "string"
+        ? row.awaiting_task_session_id
+        : null,
+    awaiting_input_mode: row.awaiting_input_mode === "code" ? "code" : null,
+    message_id: typeof row.message_id === "number" ? row.message_id : null,
+    version: Number.isSafeInteger(row.version) ? Number(row.version) : 0,
+    had_eligible_tasks: row.had_eligible_tasks === true,
+    expires_at: typeof row.expires_at === "string" ? row.expires_at : "",
+  };
+}
+
+function rpcObject(value: unknown): JsonRecord {
+  if (typeof value === "string") {
+    try {
+      return object(JSON.parse(value) as unknown);
+    } catch (error) {
+      throw new Error("Task service returned invalid JSON.", { cause: error });
+    }
+  }
+  return object(value);
+}
+
+function ensureRpcSuccess(value: unknown, fallback: string): JsonRecord {
+  const result = rpcObject(value);
+  if (result.success !== true) {
+    throw new Error(typeof result.error === "string" ? result.error : fallback);
+  }
+  return result;
+}
+
+function normalizedCode(value: string): string | null {
+  const code = value.trim().toUpperCase();
+  return /^FX-[A-HJ-NP-Z2-9]{6}$/.test(code) ? code : null;
+}
+
+function activeTaskSessionStatus(status: string): boolean {
+  return ["in_progress", "verification_failed", "retention_pending"].includes(
+    status,
+  );
+}
+
+function membershipPrecheck(status: string, isMember: boolean): string | null {
+  if (status === "left" || status === "kicked") return status;
+  if (status === "restricted" && !isMember) return "restricted_not_member";
+  return null;
+}
+
+function telegramTaskInlineKeyboard(
+  browse: BrowseSession,
+  task: TelegramTask,
+  targetUrl: string,
+): { inline_keyboard: Array<Array<Record<string, unknown>>> } {
+  const callback = (action: string) =>
+    taskCallbackData(browse.id, browse.version, action);
+  const isJoin = browse.category === "join_chat";
+  return {
+    inline_keyboard: [
+      [
+        { text: isJoin ? "🔗 Join Chat" : "✉️ Message Bot", url: targetUrl },
+        {
+          text: isJoin ? "✅ Joined" : "✅ Started",
+          callback_data: callback(isJoin ? "joined" : "started"),
+        },
+      ],
+      [
+        { text: "🔴 Report", callback_data: callback("report") },
+        { text: "⏭️ Skip", callback_data: callback("skip") },
+      ],
+      [{ text: "🏠 Home", callback_data: callback("home") }],
+    ],
+  };
+}
+
+function emptyKeyboard(browse: BrowseSession): {
+  inline_keyboard: Array<Array<Record<string, unknown>>>;
+} {
+  const callback = (action: string) =>
+    taskCallbackData(browse.id, browse.version, action);
+  if (browse.skipped_task_ids.length && browse.had_eligible_tasks) {
+    return {
+      inline_keyboard: [
+        [{ text: "🔄 Start Again", callback_data: callback("again") }],
+        [{ text: "🤖 Message Bot", callback_data: callback("message_bot") }],
+        [{ text: "🏠 Home", callback_data: callback("home") }],
+      ],
+    };
+  }
+  return {
+    inline_keyboard: [
+      [{ text: "🔄 Try Again", callback_data: callback("try") }],
+      [{ text: "🔙 Back to Earning", callback_data: callback("back") }],
+      [{ text: "🏠 Home", callback_data: callback("home") }],
+    ],
+  };
+}
+
+function reportKeyboard(browse: BrowseSession): {
+  inline_keyboard: Array<Array<Record<string, unknown>>>;
+} {
+  const rows: Array<Array<Record<string, unknown>>> = REPORT_REASONS.map(
+    (reason, index) => [
+      {
+        text: reason.label,
+        callback_data: taskCallbackData(
+          browse.id,
+          browse.version,
+          `r${index + 1}`,
+        ),
+      },
+    ],
+  );
+  rows.push([
+    {
+      text: "🔙 Back",
+      callback_data: taskCallbackData(
+        browse.id,
+        browse.version,
+        "cancel_report",
+      ),
+    },
+  ]);
+  return {
+    inline_keyboard: rows,
+  };
+}
+
+async function telegramProfile(
+  admin: AdminClient,
+  telegramId: number,
+): Promise<TelegramProfile | null> {
+  const { data, error } = await admin
+    .from("profiles")
+    .select("id,telegram_id,created_at,is_banned")
+    .eq("telegram_id", telegramId)
+    .maybeSingle();
+  if (error) throw new Error("Unable to load your linked FaucetX profile.");
+  if (!data) return null;
+  return data as TelegramProfile;
+}
+
+async function campaignsForTasks(
+  admin: AdminClient,
+  taskIds: string[],
+): Promise<Map<string, TelegramTaskCampaign>> {
+  if (!taskIds.length) return new Map();
+  const { data, error } = await admin
+    .from("telegram_channel_campaigns")
+    .select(
+      "task_id,advertiser_id,campaign_type,channel_url,channel_chat_id,retention_hours,retention_required,bot_username,bot_objective,bot_action_description,reserved_budget_usd,spent_usd,released_usd,pricing_snapshot",
+    )
+    .in("task_id", taskIds);
+  if (error) throw new Error("Unable to load Telegram task campaign settings.");
+  return new Map(
+    (data ?? []).map((row) => [row.task_id, row as TelegramTaskCampaign]),
+  );
+}
+
+async function telegramTargetingContext(
+  admin: AdminClient,
+  userId: string,
+): Promise<TelegramTaskTargetingContext> {
+  const observedSince = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const { data, error } = await admin
+    .from("task_sessions")
+    .select("country_code,device_type,updated_at,verification_data")
+    .eq("user_id", userId)
+    .gte("updated_at", observedSince)
+    .contains("verification_data", {
+      targeting_context_source: "server_task_start",
+    })
+    .order("updated_at", { ascending: false })
+    .limit(100);
+  if (error) throw new Error("Unable to load recent task targeting context.");
+  return recentTelegramTaskTargetingContext(data ?? []);
+}
+
+async function markTaskTargetingContext(
+  admin: AdminClient,
+  userId: string,
+  sessionId: string,
+  targetingContext: TelegramTaskTargetingContext,
+): Promise<void> {
+  const { data: session, error } = await admin
+    .from("task_sessions")
+    .select("country_code,device_type,verification_data")
+    .eq("id", sessionId)
+    .eq("user_id", userId)
+    .maybeSingle();
+  if (error) throw new Error("Unable to confirm task targeting context.");
+  if (!session) throw new Error("Task session could not be confirmed.");
+  if (
+    session.country_code !== targetingContext.countryCode ||
+    session.device_type !== targetingContext.deviceType
+  ) {
+    return;
+  }
+  const verificationData = object(session.verification_data);
+  const recordedAt = new Date().toISOString();
+  const { data: updated, error: updateError } = await admin
+    .from("task_sessions")
+    .update({
+      verification_data: {
+        ...verificationData,
+        targeting_context_source: "server_task_start",
+        targeting_context_recorded_at: recordedAt,
+      },
+      updated_at: recordedAt,
+    })
+    .eq("id", sessionId)
+    .eq("user_id", userId)
+    .select("id")
+    .maybeSingle();
+  if (updateError) throw new Error("Unable to record task targeting context.");
+  if (!updated) throw new Error("Task targeting context was not recorded.");
+}
+
+async function eligibleTasksFor(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  targetingContext: TelegramTaskTargetingContext,
+): Promise<EligibleTelegramTask[]> {
+  const { data: taskRows, error: taskError } = await admin
+    .from("sponsored_tasks")
+    .select(
+      "id,advertiser_id,title,description,category,status,reward_amount,starts_at,expires_at,max_participants,completed_count,budget,spent,country_targeting,device_targeting,task_config",
+    )
+    .eq("status", "active")
+    .order("reward_amount", { ascending: false })
+    .limit(1000);
+  if (taskError) throw new Error("Unable to load Telegram earning tasks.");
+  const tasks = (taskRows ?? []) as TelegramTask[];
+  const telegramTaskIds = tasks
+    .filter((task) => task.category === "telegram_join")
+    .map((task) => task.id);
+  const campaignMap = await campaignsForTasks(admin, telegramTaskIds);
+  const candidateIds = tasks
+    .filter(
+      (task) =>
+        telegramTaskCategory(task, campaignMap.get(task.id) ?? null) ===
+        browse.category,
+    )
+    .map((task) => task.id);
+  if (!candidateIds.length) return [];
+
+  const [completionResult, sessionResult] = await Promise.all([
+    admin
+      .from("task_completions")
+      .select("task_id,created_at")
+      .eq("user_id", profile.id)
+      .in("task_id", candidateIds)
+      .limit(5000),
+    admin
+      .from("task_sessions")
+      .select("id,task_id,status,expires_at,created_at,country_code,device_type,verification_data")
+      .eq("user_id", profile.id)
+      .in("task_id", candidateIds)
+      .order("created_at", { ascending: false })
+      .limit(5000),
+  ]);
+  if (completionResult.error || sessionResult.error) {
+    throw new Error("Unable to check Telegram task eligibility.");
+  }
+
+  return eligibleTelegramTasks(
+    tasks,
+    browse.category,
+    profile,
+    (completionResult.data ?? []) as Array<{
+      task_id: string;
+      created_at: string;
+    }>,
+    (sessionResult.data ?? []) as Array<{
+      id: string;
+      task_id: string;
+      status: string;
+      expires_at: string | null;
+    }>,
+    browse.skipped_task_ids,
+    browse.unavailable_task_ids,
+    campaignMap,
+    targetingContext,
+  );
+}
+
+async function updateBrowse(
+  admin: AdminClient,
+  browse: BrowseSession,
+  expectedVersion: number,
+  patch: Partial<BrowseSession>,
+): Promise<BrowseSession | null> {
+  const { data, error } = await admin
+    .from("telegram_task_browse_sessions")
+    .update({
+      ...(patch.current_task_id !== undefined
+        ? { current_task_id: patch.current_task_id }
+        : {}),
+      ...(patch.current_task_session_id !== undefined
+        ? { current_task_session_id: patch.current_task_session_id }
+        : {}),
+      ...(patch.awaiting_task_session_id !== undefined
+        ? { awaiting_task_session_id: patch.awaiting_task_session_id }
+        : {}),
+      ...(patch.awaiting_input_mode !== undefined
+        ? { awaiting_input_mode: patch.awaiting_input_mode }
+        : {}),
+      ...(patch.message_id !== undefined
+        ? { message_id: patch.message_id }
+        : {}),
+      ...(patch.skipped_task_ids !== undefined
+        ? { skipped_task_ids: patch.skipped_task_ids }
+        : {}),
+      ...(patch.unavailable_task_ids !== undefined
+        ? { unavailable_task_ids: patch.unavailable_task_ids }
+        : {}),
+      ...(patch.had_eligible_tasks !== undefined
+        ? { had_eligible_tasks: patch.had_eligible_tasks }
+        : {}),
+      ...(patch.version !== undefined ? { version: patch.version } : {}),
+      ...(patch.expires_at !== undefined
+        ? { expires_at: patch.expires_at }
+        : {}),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", browse.id)
+    .eq("user_id", browse.user_id)
+    .eq("version", expectedVersion)
+    .gt("expires_at", new Date().toISOString())
+    .select("*")
+    .maybeSingle();
+  if (error) throw new Error("Unable to update your Telegram task session.");
+  return asBrowseSession(data);
+}
+
+async function startStandardTaskSession(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  taskId: string,
+  targetingContext: TelegramTaskTargetingContext,
+): Promise<string> {
+  const { data, error } = await admin.rpc("start_task_session_for_user", {
+    p_user_id: profile.id,
+    p_task_id: taskId,
+    p_country_code: targetingContext.countryCode,
+    p_device_type: targetingContext.deviceType,
+  });
+  if (error) throw new Error("Unable to start this Telegram task session.");
+  const result = rpcObject(data);
+  if (result.success !== true) {
+    throw new TelegramTaskUnavailableError(
+      typeof result.error === "string"
+        ? result.error
+        : "This task is no longer available.",
+    );
+  }
+  const sessionId = text(object(result.session).id);
+  if (
+    !sessionId ||
+    !activeTaskSessionStatus(text(object(result.session).status))
+  ) {
+    throw new TelegramTaskUnavailableError(
+      "This task already has an active or completed submission.",
+    );
+  }
+  return sessionId;
+}
+
+async function prepareBotCampaign(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  task: TelegramTask,
+  existingSessionId: string | null,
+  targetingContext: TelegramTaskTargetingContext,
+): Promise<{ sessionId: string; targetUrl: string }> {
+  const action = existingSessionId ? "telegram_resume" : "telegram_start";
+  const { data, error } = await admin.functions.invoke(
+    "telegram-bot-campaign",
+    {
+      body: {
+        action,
+        telegram_user_id: String(profile.telegram_id),
+        ...(existingSessionId
+          ? { session_id: existingSessionId }
+          : {
+              task_id: task.id,
+              country_code: targetingContext.countryCode,
+              device_type: targetingContext.deviceType,
+            }),
+      },
+    },
+  );
+  if (error)
+    throw new Error(
+      existingSessionId
+        ? "This Telegram Bot task session is unavailable."
+        : "This Telegram Bot task could not be started.",
+    );
+  const result = ensureRpcSuccess(
+    data,
+    "This Telegram Bot task session is unavailable.",
+  );
+  const sessionId = text(result.session_id);
+  const expiresAt = text(result.expires_at);
+  const expiryTime = Date.parse(expiresAt);
+  const targetUrl = telegramTaskUrl(text(result.bot_url));
+  if (
+    !sessionId ||
+    !expiresAt ||
+    !Number.isFinite(expiryTime) ||
+    expiryTime <= Date.now() ||
+    !targetUrl
+  ) {
+    throw new Error(
+      "Telegram Bot campaign settings are incomplete or expired.",
+    );
+  }
+  return { sessionId, targetUrl };
+}
+
+async function prepareTaskSession(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  entry: EligibleTelegramTask,
+): Promise<{ sessionId: string; targetUrl: string }> {
+  const { task, campaign, existingSession } = entry;
+  if (!campaign || telegramTaskCategory(task, campaign) !== browse.category) {
+    throw new TelegramTaskUnavailableError(
+      "This Telegram task has no supported advertiser campaign.",
+    );
+  }
+  const campaignUrl = telegramTaskUrl(campaign.channel_url);
+  if (!campaignUrl || !campaign.channel_chat_id) {
+    throw new TelegramTaskUnavailableError(
+      "This advertiser campaign is missing its verified Telegram destination.",
+    );
+  }
+  const existingSessionId = existingSession?.id ?? null;
+  let sessionId: string;
+  let targetUrl = campaignUrl;
+
+  if (browse.category === "message_bot" && campaign.campaign_type === "bot") {
+    const prepared = await prepareBotCampaign(
+      admin,
+      profile,
+      task,
+      existingSessionId,
+      entry.targetingContext,
+    );
+    sessionId = prepared.sessionId;
+    targetUrl = prepared.targetUrl;
+  } else if (browse.category === "message_bot") {
+    throw new TelegramTaskUnavailableError(
+      "This Bot task is not backed by an advertiser Bot campaign.",
+    );
+  } else if (
+    existingSession &&
+    activeTaskSessionStatus(existingSession.status)
+  ) {
+    sessionId = existingSession.id;
+  } else if (campaign.campaign_type === "group") {
+    const member = await getTelegramChatMember(
+      campaign.channel_chat_id,
+      profile.telegram_id,
+    );
+    if (!member)
+      throw new Error("Group membership eligibility could not be checked.");
+    const precheck = membershipPrecheck(member.status, member.is_member);
+    if (!precheck)
+      throw new TelegramTaskUnavailableError(
+        "This group task is only available to new members.",
+      );
+    const { data, error } = await admin.rpc(
+      "start_telegram_group_campaign_participation",
+      {
+        p_user_id: profile.id,
+        p_task_id: task.id,
+        p_country_code: entry.targetingContext.countryCode,
+        p_device_type: entry.targetingContext.deviceType,
+        p_membership_precheck: precheck,
+      },
+    );
+    if (error) throw new Error("Unable to start this group task session.");
+    const result = rpcObject(data);
+    if (result.success !== true) {
+      throw new TelegramTaskUnavailableError(
+        typeof result.error === "string"
+          ? result.error
+          : "This group task is no longer available.",
+      );
+    }
+    sessionId = text(object(result.session).id);
+    if (!sessionId) throw new Error("Group task session was not returned.");
+  } else if (campaign.campaign_type === "channel") {
+    sessionId = await startStandardTaskSession(
+      admin,
+      profile,
+      task.id,
+      entry.targetingContext,
+    );
+  } else {
+    throw new TelegramTaskUnavailableError(
+      "This task has no supported advertiser campaign type.",
+    );
+  }
+
+  await markTaskTargetingContext(
+    admin,
+    profile.id,
+    sessionId,
+    entry.targetingContext,
+  );
+  const validatedUrl = telegramTaskUrl(targetUrl);
+  if (!validatedUrl)
+    throw new Error("This task does not have a valid Telegram destination.");
+  return { sessionId, targetUrl: validatedUrl };
+}
+
+function taskMarkup(
+  browse: BrowseSession,
+  task: TelegramTask,
+  targetUrl: string,
+) {
+  return telegramTaskInlineKeyboard(browse, task, targetUrl);
+}
+
+function taskInstructionsText(
+  task: TelegramTask,
+  category: TelegramTaskCategory,
+  campaign: TelegramTaskCampaign | null,
+): string {
+  return taskCardText(task, category, campaign);
+}
+
+async function editOrSend(
+  admin: AdminClient,
+  browse: BrowseSession,
+  chatId: number,
+  content: string,
+  replyMarkup: { inline_keyboard: Array<Array<Record<string, unknown>>> },
+): Promise<void> {
+  if (browse.message_id) {
+    const edited = await editTelegramMessage(
+      chatId,
+      browse.message_id,
+      content,
+      replyMarkup,
+    );
+    if (edited) return;
+  }
+  const sent = await sendTelegramMessageWithId(chatId, content, {
+    replyMarkup,
+  });
+  if (!sent) throw new Error("Unable to display Telegram task navigation.");
+  const { error } = await admin
+    .from("telegram_task_browse_sessions")
+    .update({
+      message_id: sent.message_id,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", browse.id)
+    .eq("user_id", browse.user_id)
+    .eq("version", browse.version)
+    .gt("expires_at", new Date().toISOString());
+  if (error) throw new Error("Unable to save Telegram task message state.");
+  browse.message_id = sent.message_id;
+}
+
+async function displayNextTask(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  chatId: number,
+  announcement = "",
+): Promise<void> {
+  const targetingContext = await telegramTargetingContext(admin, profile.id);
+  let attempts = 0;
+  while (attempts < 50) {
+    attempts += 1;
+    const candidates = await eligibleTasksFor(
+      admin,
+      profile,
+      browse,
+      targetingContext,
+    );
+    const entry = candidates[0];
+    if (!entry) {
+      const next = await updateBrowse(admin, browse, browse.version, {
+        current_task_id: null,
+        current_task_session_id: null,
+        awaiting_task_session_id: null,
+        awaiting_input_mode: null,
+        version: browse.version + 1,
+        expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      });
+      if (!next) throw new Error("This Telegram task session has expired.");
+      const allViewed =
+        next.skipped_task_ids.length > 0 && next.had_eligible_tasks;
+      const targetingNotice =
+        !targetingContext.countryCode || !targetingContext.deviceType
+          ? "\n\nSome targeted campaigns may be unavailable because your recent country or device context could not be determined. Open FaucetX and start a task from your current device to refresh it."
+          : "";
+      const content = allViewed
+        ? `${announcement ? `${announcement}\n\n` : ""}<b>🎉 You've viewed all available tasks!</b>\n\nThere are no more tasks available in this category right now. Check back later for new opportunities.`
+        : `${announcement ? `${announcement}\n\n` : ""}<b>😔 No tasks available right now</b>\n\nThere are currently no available tasks in this category. Please check back later.${targetingNotice}`;
+      await editOrSend(admin, next, chatId, content, emptyKeyboard(next));
+      return;
+    }
+
+    let prepared: { sessionId: string; targetUrl: string };
+    try {
+      prepared = await prepareTaskSession(admin, profile, browse, entry);
+    } catch (error) {
+      if (!(error instanceof TelegramTaskUnavailableError)) throw error;
+      const updated = await updateBrowse(admin, browse, browse.version, {
+        unavailable_task_ids: [...browse.unavailable_task_ids, entry.task.id],
+        awaiting_task_session_id: null,
+        awaiting_input_mode: null,
+        version: browse.version + 1,
+      });
+      if (!updated) throw new Error("This Telegram task session has expired.");
+      Object.assign(browse, updated);
+      console.warn("telegram_task_unavailable", {
+        taskId: entry.task.id,
+        reason: error instanceof Error ? error.message : "unknown",
+      });
+      continue;
+    }
+
+    const next = await updateBrowse(admin, browse, browse.version, {
+      current_task_id: entry.task.id,
+      current_task_session_id: prepared.sessionId,
+      awaiting_task_session_id: null,
+      awaiting_input_mode: null,
+      had_eligible_tasks: true,
+      version: browse.version + 1,
+      expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    });
+    if (!next) throw new Error("This Telegram task session has expired.");
+    const content = `${announcement ? `${announcement}\n\n` : ""}${taskInstructionsText(entry.task, next.category, entry.campaign)}`;
+    await editOrSend(
+      admin,
+      next,
+      chatId,
+      content,
+      taskMarkup(next, entry.task, prepared.targetUrl),
+    );
+    return;
+  }
+  throw new Error("Unable to find an eligible Telegram task.");
+}
+
+async function beginBrowse(
+  telegramId: number,
+  category: TelegramTaskCategory,
+  chatId: number,
+): Promise<void> {
+  const admin = getAdminClient();
+  const profile = await telegramProfile(admin, telegramId);
+  if (!profile) {
+    await sendTelegramMessage(
+      chatId,
+      "Link your FaucetX account before browsing Telegram tasks.",
+      {
+        replyMarkup: HOME_KEYBOARD,
+      },
+    );
+    return;
+  }
+  const now = new Date().toISOString();
+  const { error: expireError } = await admin
+    .from("telegram_task_browse_sessions")
+    .update({ expires_at: now, updated_at: now })
+    .eq("user_id", profile.id)
+    .gt("expires_at", now);
+  if (expireError) throw new Error("Unable to start Telegram task browsing.");
+  const { data, error } = await admin
+    .from("telegram_task_browse_sessions")
+    .insert({
+      user_id: profile.id,
+      telegram_user_id: telegramId,
+      category,
+      expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+    })
+    .select("*")
+    .single();
+  if (error) throw new Error("Unable to start Telegram task browsing.");
+  const browse = asBrowseSession(data);
+  if (!browse) throw new Error("Unable to create Telegram task session.");
+  await displayNextTask(admin, profile, browse, chatId);
+}
+
+async function currentBrowseForUser(
+  admin: AdminClient,
+  profile: TelegramProfile,
+): Promise<BrowseSession | null> {
+  const { data, error } = await admin
+    .from("telegram_task_browse_sessions")
+    .select("*")
+    .eq("user_id", profile.id)
+    .eq("telegram_user_id", profile.telegram_id)
+    .gt("expires_at", new Date().toISOString())
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error("Unable to load your Telegram task session.");
+  return asBrowseSession(data);
+}
+
+async function claimCallback(
+  admin: AdminClient,
+  callback: TelegramTaskCallback,
+): Promise<{ browse: BrowseSession; action: string } | null> {
+  const parsed = parseTaskCallbackData(callback.data);
+  const message = callback.message;
+  if (
+    !parsed ||
+    !message ||
+    message.chat.type !== "private" ||
+    message.chat.id !== callback.from.id
+  )
+    return null;
+  const { data, error } = await admin
+    .from("telegram_task_browse_sessions")
+    .update({
+      version: parsed.version + 1,
+      expires_at: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", parsed.sessionId)
+    .eq("telegram_user_id", callback.from.id)
+    .eq("message_id", message.message_id)
+    .eq("version", parsed.version)
+    .gt("expires_at", new Date().toISOString())
+    .select("*")
+    .maybeSingle();
+  if (error) throw new Error("Unable to validate Telegram task button.");
+  const browse = asBrowseSession(data);
+  return browse ? { browse, action: parsed.action } : null;
+}
+
+async function readTask(
+  admin: AdminClient,
+  taskId: string,
+): Promise<TelegramTask | null> {
+  const { data, error } = await admin
+    .from("sponsored_tasks")
+    .select(
+      "id,title,description,category,status,reward_amount,starts_at,expires_at,max_participants,completed_count,budget,spent,country_targeting,device_targeting,task_config",
+    )
+    .eq("id", taskId)
+    .maybeSingle();
+  if (error) throw new Error("Unable to load the current Telegram task.");
+  return data as TelegramTask | null;
+}
+
+async function readCampaign(
+  admin: AdminClient,
+  taskId: string,
+): Promise<TelegramTaskCampaign | null> {
+  const campaigns = await campaignsForTasks(admin, [taskId]);
+  return campaigns.get(taskId) ?? null;
+}
+
+async function refreshTaskCard(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  chatId: number,
+  prefix = "",
+): Promise<void> {
+  if (!browse.current_task_id) return;
+  const task = await readTask(admin, browse.current_task_id);
+  const campaign = await readCampaign(admin, browse.current_task_id);
+  if (!task) throw new Error("This Telegram task is no longer available.");
+  if (!campaign || telegramTaskCategory(task, campaign) !== browse.category) {
+    throw new TelegramTaskUnavailableError(
+      "This Telegram campaign is no longer available.",
+    );
+  }
+  const url =
+    browse.category === "message_bot" && campaign?.campaign_type === "bot"
+      ? await botCampaignTargetUrl(admin, profile, browse)
+      : telegramTaskUrl(campaign.channel_url);
+  if (!url) throw new Error("This Telegram task link is unavailable.");
+  const content = `${prefix ? `${escapeTelegramText(prefix)}\n\n` : ""}${taskInstructionsText(task, browse.category, campaign)}`;
+  await editOrSend(
+    admin,
+    browse,
+    chatId,
+    content,
+    taskMarkup(browse, task, url),
+  );
+}
+
+async function botCampaignTargetUrl(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+): Promise<string> {
+  if (!browse.current_task_session_id)
+    throw new Error("The Bot campaign session is unavailable.");
+  const { data, error } = await admin.functions.invoke(
+    "telegram-bot-campaign",
+    {
+      body: {
+        action: "telegram_resume",
+        telegram_user_id: String(profile.telegram_id),
+        session_id: browse.current_task_session_id,
+      },
+    },
+  );
+  if (error) throw new Error("The Bot campaign session is unavailable.");
+  const result = ensureRpcSuccess(
+    data,
+    "The Bot campaign link is unavailable.",
+  );
+  const expiresAt =
+    typeof result.expires_at === "string" ? Date.parse(result.expires_at) : NaN;
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+    throw new Error("The Bot campaign session has expired.");
+  }
+  const url = telegramTaskUrl(text(result.bot_url));
+  if (!url) throw new Error("The Bot campaign link is unavailable.");
+  return url;
+}
+
+async function markUnavailableAndContinue(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  chatId: number,
+  announcement: string,
+): Promise<void> {
+  if (!browse.current_task_id) return;
+  const updated = await updateBrowse(admin, browse, browse.version, {
+    unavailable_task_ids: [
+      ...browse.unavailable_task_ids,
+      browse.current_task_id,
+    ],
+    current_task_id: null,
+    current_task_session_id: null,
+    awaiting_task_session_id: null,
+    awaiting_input_mode: null,
+    version: browse.version,
+  });
+  if (!updated) throw new Error("This Telegram task session has expired.");
+  await displayNextTask(admin, profile, updated, chatId, announcement);
+}
+
+async function addTaskAttempt(
+  admin: AdminClient,
+  browse: BrowseSession,
+  method: string,
+  success: boolean,
+  status: string,
+  error?: string,
+): Promise<void> {
+  if (!browse.current_task_session_id) return;
+  const { error: insertError } = await admin
+    .from("task_verification_attempts")
+    .insert({
+      session_id: browse.current_task_session_id,
+      user_id: browse.user_id,
+      method,
+      submitted_data: {},
+      success,
+      status,
+      error_code: success ? null : status,
+      error: error ?? null,
+    });
+  if (insertError)
+    throw new Error("Unable to record Telegram verification attempt.");
+}
+
+async function setAwaitingInput(
+  admin: AdminClient,
+  browse: BrowseSession,
+): Promise<void> {
+  if (!browse.current_task_session_id)
+    throw new Error("The task session is unavailable.");
+  const updated = await updateBrowse(admin, browse, browse.version, {
+    awaiting_task_session_id: browse.current_task_session_id,
+    awaiting_input_mode: "code",
+  });
+  if (!updated) throw new Error("This Telegram task session has expired.");
+  Object.assign(browse, updated);
+}
+
+async function verifyMembership(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  task: TelegramTask,
+  campaign: TelegramTaskCampaign,
+  chatId: number,
+): Promise<void> {
+  if (!browse.current_task_session_id)
+    throw new Error("The task session is unavailable.");
+  if (
+    !["channel", "group"].includes(campaign.campaign_type ?? "") ||
+    telegramTaskCategory(task, campaign) !== "join_chat"
+  ) {
+    throw new TelegramTaskUnavailableError(
+      "This task has no supported channel or group campaign verification.",
+    );
+  }
+
+  const { data, error } = await admin.functions.invoke(
+    "telegram-channel-campaign",
+    telegramInternalServiceOptions({
+      action: "telegram_verify_initial",
+      telegram_user_id: String(profile.telegram_id),
+      session_id: browse.current_task_session_id,
+    }),
+  );
+  if (error) throw new Error("Unable to verify Telegram campaign membership.");
+  const result = rpcObject(data);
+  if (result.status === "rewarded" || result.task_session_status === "rewarded") {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      `✅ Membership verified and ${Number(result.reward ?? 0).toLocaleString("en-US")} FCX was settled securely.`,
+    );
+    return;
+  }
+  if (result.error_code === "not_joined") {
+    await refreshTaskCard(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "You are not a member yet. Join the chat first, then press ✅ Joined again.",
+    );
+    return;
+  }
+  if (result.success !== true || result.status !== "retention_pending") {
+    throw new Error(
+      typeof result.error === "string"
+        ? result.error
+        : "The campaign membership requirement could not be recorded.",
+    );
+  }
+  const deadline =
+    typeof result.retention_deadline === "string"
+      ? Date.parse(result.retention_deadline)
+      : NaN;
+  if (!Number.isFinite(deadline)) {
+    throw new Error("The campaign retention deadline was not returned.");
+  }
+  const remainingHours = Math.max(
+    0,
+    Math.ceil((deadline - Date.now()) / 3_600_000),
+  );
+  await refreshTaskCard(
+    admin,
+    profile,
+    browse,
+    chatId,
+    remainingHours > 0
+      ? `Membership verified. Stay in the ${campaign.campaign_type} for ${remainingHours} more hour(s), then press ✅ Joined again.`
+      : "Membership verified. Press ✅ Joined again to complete the final membership check.",
+  );
+}
+
+async function verifyChannelCampaignRetention(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  campaign: TelegramTaskCampaign,
+  chatId: number,
+): Promise<void> {
+  if (!browse.current_task_session_id)
+    throw new Error("The task session is unavailable.");
+  const { data: session, error: sessionError } = await admin
+    .from("task_sessions")
+    .select("status,retention_deadline")
+    .eq("id", browse.current_task_session_id)
+    .eq("user_id", profile.id)
+    .maybeSingle();
+  if (sessionError) throw new Error("Unable to load your task progress.");
+  if (session && ["rejected", "expired"].includes(session.status)) {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "This campaign participation is no longer available.",
+    );
+    return;
+  }
+  if (
+    !session ||
+    session.status !== "retention_pending" ||
+    !session.retention_deadline
+  ) {
+    const task = browse.current_task_id
+      ? await readTask(admin, browse.current_task_id)
+      : null;
+    if (!task) throw new Error("This Telegram task is no longer available.");
+    await verifyMembership(admin, profile, browse, task, campaign, chatId);
+    return;
+  }
+  const { data, error } = await admin.functions.invoke(
+    "telegram-channel-campaign",
+    telegramInternalServiceOptions({
+      action: "telegram_verify_retention",
+      telegram_user_id: String(profile.telegram_id),
+      session_id: browse.current_task_session_id,
+    }),
+  );
+  if (error) throw new Error("Unable to verify Telegram campaign retention.");
+  const result = rpcObject(data);
+  if (result.error_code === "retention_pending") {
+    const deadline = Date.parse(String(result.retention_deadline ?? ""));
+    const serverNow = Date.parse(String(result.server_now ?? ""));
+    const hours =
+      Number.isFinite(deadline) && Number.isFinite(serverNow)
+        ? Math.max(1, Math.ceil((deadline - serverNow) / 3_600_000))
+        : 1;
+    await refreshTaskCard(
+      admin,
+      profile,
+      browse,
+      chatId,
+      `You still need to remain a member for ${hours} more hour(s).`,
+    );
+    return;
+  }
+  if (result.status === "rejected" || result.status === "expired") {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      typeof result.error === "string"
+        ? result.error
+        : "Membership was not maintained for the required stay period.",
+    );
+    return;
+  }
+  if (result.success !== true || result.status !== "rewarded") {
+    await refreshTaskCard(
+      admin,
+      profile,
+      browse,
+      chatId,
+      typeof result.error === "string"
+        ? result.error
+        : "The campaign could not be settled.",
+    );
+    return;
+  }
+  await markUnavailableAndContinue(
+    admin,
+    profile,
+    browse,
+    chatId,
+    `✅ Membership retained and ${Number(result.reward ?? 0).toLocaleString("en-US")} FCX was settled securely.`,
+  );
+}
+
+async function checkBotCampaign(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  chatId: number,
+): Promise<void> {
+  if (!browse.current_task_session_id)
+    throw new Error("The Bot campaign session is unavailable.");
+  const { data, error } = await admin.rpc("get_telegram_bot_campaign_session", {
+    p_user_id: browse.user_id,
+    p_session_id: browse.current_task_session_id,
+  });
+  if (error) throw new Error("Unable to check the Bot campaign.");
+  const result = rpcObject(data);
+  if (
+    result.task_session_status === "rewarded" ||
+    result.status === "rewarded"
+  ) {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "✅ The advertiser’s signed verification and code were accepted. FaucetX settled your reward.",
+    );
+    return;
+  }
+  if (
+    result.status === "expired" ||
+    result.task_session_status === "expired" ||
+    result.status === "rejected"
+  ) {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "This Bot task session has expired.",
+    );
+    return;
+  }
+  let message =
+    "Pressing ✅ Started does not award FCX. Open the advertiser bot and complete the configured interaction first.";
+  if (result.status === "bot_started") {
+    await setAwaitingInput(admin, browse);
+    message =
+      "The advertiser bot interaction was verified. Send the FX-XXXXXX verification code it provided here; FaucetX will still wait for the signed completion callback before settling the reward.";
+  } else if (result.status === "code_submitted") {
+    const updated = await updateBrowse(admin, browse, browse.version, {
+      awaiting_task_session_id: null,
+      awaiting_input_mode: null,
+    });
+    if (updated) Object.assign(browse, updated);
+    message =
+      "Your code was accepted. FaucetX is waiting for the advertiser bot’s signed verification callback. No reward is credited until both checks succeed.";
+  }
+  await sendTelegramMessage(chatId, message);
+}
+
+async function handleStarted(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  chatId: number,
+): Promise<void> {
+  if (!browse.current_task_id || !browse.current_task_session_id)
+    throw new Error("This task button has expired.");
+  const task = await readTask(admin, browse.current_task_id);
+  if (!task) throw new Error("This task is no longer available.");
+  const campaign = await readCampaign(admin, task.id);
+  if (
+    !campaign ||
+    campaign.campaign_type !== "bot" ||
+    telegramTaskCategory(task, campaign) !== "message_bot"
+  ) {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "This task does not have a supported advertiser Bot campaign.",
+    );
+    return;
+  }
+  await checkBotCampaign(admin, profile, browse, chatId);
+}
+
+async function handleReport(
+  admin: AdminClient,
+  browse: BrowseSession,
+  chatId: number,
+): Promise<void> {
+  if (!browse.current_task_id) throw new Error("This task button has expired.");
+  const task = await readTask(admin, browse.current_task_id);
+  if (!task) throw new Error("This task is no longer available.");
+  const content =
+    "<b>Report this task</b>\n\nChoose the reason that best describes the issue.";
+  await editOrSend(admin, browse, chatId, content, reportKeyboard(browse));
+}
+
+async function recordTaskReport(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  action: string,
+  chatId: number,
+): Promise<void> {
+  const selected = REPORT_REASONS[Number(action.slice(1)) - 1];
+  if (!selected || !browse.current_task_id)
+    throw new Error("Invalid task report selection.");
+  const { error } = await admin.from("telegram_task_reports").insert({
+    task_id: browse.current_task_id,
+    user_id: browse.user_id,
+    telegram_user_id: browse.telegram_user_id,
+    category: browse.category,
+    reason: selected.code,
+  });
+  if (error?.code === "23505") {
+    await refreshTaskCard(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "You have already reported this task.",
+    );
+    return;
+  }
+  if (error) throw new Error("Unable to record your task report.");
+  await refreshTaskCard(
+    admin,
+    profile,
+    browse,
+    chatId,
+    "✅ Your report was recorded. Thank you for helping keep FaucetX tasks safe.",
+  );
+}
+
+async function processCallback(
+  admin: AdminClient,
+  callback: TelegramTaskCallback,
+): Promise<boolean> {
+  if (!parseTaskCallbackData(callback.data)) return false;
+  const message = callback.message;
+  if (
+    !message ||
+    message.chat.type !== "private" ||
+    message.chat.id !== callback.from.id
+  )
+    return true;
+  const claimed = await claimCallback(admin, callback);
+  if (!claimed) {
+    await sendTelegramMessage(
+      message.chat.id,
+      "This task button has expired. Please start a new task browsing session.",
+    );
+    return true;
+  }
+  const { browse, action } = claimed;
+  const profile = await telegramProfile(admin, browse.telegram_user_id);
+  if (!profile || profile.id !== browse.user_id) {
+    await sendTelegramMessage(
+      message.chat.id,
+      "Your FaucetX profile could not be verified.",
+    );
+    return true;
+  }
+
+  if (action === "home") {
+    const now = new Date().toISOString();
+    const { error } = await admin
+      .from("telegram_task_browse_sessions")
+      .update({ expires_at: now, updated_at: now })
+      .eq("id", browse.id)
+      .eq("version", browse.version);
+    if (error) throw new Error("Unable to close your Telegram task session.");
+    await sendTelegramMessage(message.chat.id, "Choose an option:", {
+      replyMarkup: HOME_KEYBOARD,
+    });
+    return true;
+  }
+  if (action === "back") {
+    const now = new Date().toISOString();
+    const { error } = await admin
+      .from("telegram_task_browse_sessions")
+      .update({ expires_at: now, updated_at: now })
+      .eq("id", browse.id)
+      .eq("version", browse.version);
+    if (error) throw new Error("Unable to close your Telegram task session.");
+    await sendTelegramMessage(
+      message.chat.id,
+      "💸 <b>Start Earning</b>\n\nChoose an earning option below to start completing tasks and earning FCX rewards.\n\nSelect the task category you want to participate in:",
+      { replyMarkup: EARNING_KEYBOARD },
+    );
+    return true;
+  }
+  if (action === "join_chat" || action === "message_bot") {
+    await beginBrowse(callback.from.id, action, message.chat.id);
+    return true;
+  }
+  if (action === "skip") {
+    if (!browse.current_task_id) {
+      await sendTelegramMessage(
+        message.chat.id,
+        "There is no current task to skip.",
+      );
+      return true;
+    }
+    const updated = await updateBrowse(admin, browse, browse.version, {
+      skipped_task_ids: [...browse.skipped_task_ids, browse.current_task_id],
+      current_task_id: null,
+      current_task_session_id: null,
+      awaiting_task_session_id: null,
+      awaiting_input_mode: null,
+    });
+    if (!updated) {
+      await sendTelegramMessage(
+        message.chat.id,
+        "This task session has expired. Start browsing again.",
+      );
+      return true;
+    }
+    await displayNextTask(admin, profile, updated, message.chat.id);
+    return true;
+  }
+  if (action === "again") {
+    const updated = await updateBrowse(admin, browse, browse.version, {
+      skipped_task_ids: [],
+      current_task_id: null,
+      current_task_session_id: null,
+      awaiting_task_session_id: null,
+      awaiting_input_mode: null,
+    });
+    if (!updated) {
+      await sendTelegramMessage(
+        message.chat.id,
+        "This task session has expired. Start browsing again.",
+      );
+      return true;
+    }
+    await displayNextTask(admin, profile, updated, message.chat.id);
+    return true;
+  }
+  if (action === "try") {
+    await displayNextTask(admin, profile, browse, message.chat.id);
+    return true;
+  }
+  if (action === "report") {
+    await handleReport(admin, browse, message.chat.id);
+    return true;
+  }
+  if (action === "cancel_report") {
+    await refreshTaskCard(admin, profile, browse, message.chat.id);
+    return true;
+  }
+  if (/^r[1-4]$/.test(action)) {
+    await recordTaskReport(admin, profile, browse, action, message.chat.id);
+    return true;
+  }
+  if (action === "joined" || action === "started") {
+    if (!browse.current_task_id || !browse.current_task_session_id) {
+      await sendTelegramMessage(
+        message.chat.id,
+        "This task button has expired.",
+      );
+      return true;
+    }
+    const task = await readTask(admin, browse.current_task_id);
+    const campaign = task ? await readCampaign(admin, task.id) : null;
+    if (
+      !task ||
+      !campaign ||
+      telegramTaskCategory(task, campaign) !== browse.category
+    ) {
+      await sendTelegramMessage(
+        message.chat.id,
+        "This advertiser campaign is no longer available.",
+      );
+      return true;
+    }
+    if (action === "joined") {
+      if (browse.category !== "join_chat") {
+        await sendTelegramMessage(
+          message.chat.id,
+          "This button is not valid for the current campaign.",
+        );
+        return true;
+      }
+      await verifyChannelCampaignRetention(
+        admin,
+        profile,
+        browse,
+        campaign,
+        message.chat.id,
+      );
+    } else {
+      if (browse.category !== "message_bot") {
+        await sendTelegramMessage(
+          message.chat.id,
+          "This button is not valid for the current campaign.",
+        );
+        return true;
+      }
+      await handleStarted(admin, profile, browse, message.chat.id);
+    }
+    return true;
+  }
+  return true;
+}
+
+async function submitBotCampaignCode(
+  admin: AdminClient,
+  profile: TelegramProfile,
+  browse: BrowseSession,
+  rawCode: string,
+  chatId: number,
+): Promise<void> {
+  const code = normalizedCode(rawCode);
+  if (!code) {
+    await sendTelegramMessage(
+      chatId,
+      "Send the verification code in FX-XXXXXX format. Pressing ✅ Started alone does not award FCX.",
+    );
+    return;
+  }
+  if (!browse.current_task_session_id)
+    throw new Error("Bot campaign verification is unavailable.");
+  const { data, error } = await admin.functions.invoke(
+    "telegram-bot-campaign",
+    {
+      body: {
+        action: "telegram_submit_code",
+        telegram_user_id: String(profile.telegram_id),
+        session_id: browse.current_task_session_id,
+        code,
+      },
+    },
+  );
+  if (error) throw new Error("Unable to submit the Bot campaign code.");
+  const result = rpcObject(data);
+  if (
+    result.status === "rewarded" ||
+    result.task_session_status === "rewarded"
+  ) {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "✅ Your code and the advertiser’s signed callback were accepted. FaucetX settled the reward securely.",
+    );
+    return;
+  }
+  if (result.error_code === "incorrect_code") {
+    await sendTelegramMessage(
+      chatId,
+      `That code was not accepted. Attempts remaining: ${Number(result.attempts_remaining ?? 0)}.`,
+    );
+    return;
+  }
+  if (result.error_code === "attempt_limit" || result.status === "rejected") {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "This Bot task was rejected after the verification attempt limit.",
+    );
+    return;
+  }
+  if (result.status === "expired") {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "This Bot task session has expired.",
+    );
+    return;
+  }
+  if (result.error_code === "campaign_inactive") {
+    await markUnavailableAndContinue(
+      admin,
+      profile,
+      browse,
+      chatId,
+      "This Bot campaign is no longer active.",
+    );
+    return;
+  }
+  if (result.success !== true || result.status !== "code_submitted") {
+    await sendTelegramMessage(
+      chatId,
+      "FaucetX could not confirm that code. Please check it and try again.",
+    );
+    return;
+  }
+  const updated = await updateBrowse(admin, browse, browse.version, {
+    awaiting_task_session_id: null,
+    awaiting_input_mode: null,
+  });
+  if (updated) Object.assign(browse, updated);
+  await sendTelegramMessage(
+    chatId,
+    "Your code was accepted. The reward remains pending until FaucetX receives the advertiser’s signed verification callback.",
+  );
+}
+
+export async function showTelegramEarningMenu(chatId: number): Promise<void> {
+  await sendTelegramMessage(
+    chatId,
+    "💸 <b>Start Earning</b>\n\nChoose an earning option below to start completing tasks and earning FCX rewards.\n\nSelect the task category you want to participate in:",
+    { replyMarkup: EARNING_KEYBOARD },
+  );
+}
+
+export async function showTelegramHome(chatId: number): Promise<void> {
+  await sendTelegramMessage(chatId, "Choose an option:", {
+    replyMarkup: HOME_KEYBOARD,
+  });
+}
+
+export async function handleTelegramTaskText(
+  message: TelegramTaskMessage,
+): Promise<boolean> {
+  if (
+    message.chat.type !== "private" ||
+    message.from?.id !== message.chat.id ||
+    (message.text ?? "").startsWith("/")
+  )
+    return false;
+  const admin = getAdminClient();
+  const profile = await telegramProfile(admin, message.from.id);
+  if (!profile) return false;
+  const browse = await currentBrowseForUser(admin, profile);
+  if (
+    !browse?.current_task_id ||
+    browse.awaiting_task_session_id !== browse.current_task_session_id ||
+    browse.category !== "message_bot" ||
+    browse.awaiting_input_mode !== "code"
+  )
+    return false;
+  if (!browse.current_task_session_id) {
+    await sendTelegramMessage(
+      message.chat.id,
+      "This task session has expired. Start browsing again.",
+    );
+    return true;
+  }
+  const task = await readTask(admin, browse.current_task_id);
+  const campaign = task ? await readCampaign(admin, task.id) : null;
+  if (
+    !task ||
+    !campaign ||
+    campaign.campaign_type !== "bot" ||
+    telegramTaskCategory(task, campaign) !== "message_bot"
+  ) {
+    await sendTelegramMessage(
+      message.chat.id,
+      "This advertiser Bot campaign is no longer available.",
+    );
+    return true;
+  }
+  await submitBotCampaignCode(
+    admin,
+    profile,
+    browse,
+    message.text ?? message.caption ?? "",
+    message.chat.id,
+  );
+  return true;
+}
+
+export async function handleTelegramTaskPhoto(
+  message: TelegramTaskMessage,
+): Promise<boolean> {
+  if (
+    !message.photo?.length ||
+    message.chat.type !== "private" ||
+    message.from?.id !== message.chat.id
+  )
+    return false;
+  const admin = getAdminClient();
+  const profile = await telegramProfile(admin, message.from.id);
+  if (!profile) return false;
+  const browse = await currentBrowseForUser(admin, profile);
+  if (!browse?.current_task_id) return false;
+  const messageText =
+    browse.category === "join_chat"
+      ? "Telegram channel and group tasks are verified by checking your live membership; screenshots cannot replace that check."
+      : "Advertiser Bot campaigns require their unique verification code and authenticated callback. Send the code as text.";
+  await sendTelegramMessage(message.chat.id, messageText);
+  return true;
+}
+
+export async function handleTelegramTaskCallback(
+  callback: TelegramTaskCallback,
+): Promise<boolean> {
+  if (!parseTaskCallbackData(callback.data)) return false;
+  await processCallback(getAdminClient(), callback);
+  return true;
+}
+
+export async function startTelegramTaskCategory(
+  telegramId: number,
+  category: TelegramTaskCategory,
+  chatId: number,
+): Promise<void> {
+  await beginBrowse(telegramId, category, chatId);
+}

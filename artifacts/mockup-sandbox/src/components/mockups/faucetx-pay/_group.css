@@ -1,0 +1,20 @@
+/* FaucetX Pay — Premium Wallet Design Tokens */
+
+:root {
+  --bg-primary: #090B12;
+  --bg-secondary: #111827;
+  --glass-bg: rgba(255, 255, 255, 0.08);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --primary: #229ED9;
+  --primary-grad-start: #229ED9;
+  --primary-grad-end: #4F7CFF;
+  --gold: #F5B301;
+  --success: #10B981;
+  --warning: #F59E0B;
+  --danger: #EF4444;
+  --text-primary: #FFFFFF;
+  --text-secondary: #B6BDC8;
+  --text-muted: #6B7280;
+  --radius-lg: 20px;
+  --radius-xl: 24px;
+}

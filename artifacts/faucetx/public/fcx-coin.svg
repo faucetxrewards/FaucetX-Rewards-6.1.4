@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <defs>
+    <radialGradient id="coinBg" cx="50%" cy="40%" r="60%">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="40%" stop-color="#fbbf24"/>
+      <stop offset="80%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#92400e"/>
+    </radialGradient>
+    <linearGradient id="coinRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="50%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#78350f"/>
+    </linearGradient>
+    <radialGradient id="coinShine" cx="35%" cy="30%" r="40%">
+      <stop offset="0%" stop-color="#fffbeb" stop-opacity="0.8"/>
+      <stop offset="60%" stop-color="#fef3c7" stop-opacity="0.3"/>
+      <stop offset="100%" stop-color="#fef3c7" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <circle cx="60" cy="60" r="58" fill="url(#coinRim)"/>
+  <circle cx="60" cy="60" r="52" fill="url(#coinBg)"/>
+  <circle cx="60" cy="60" r="52" fill="url(#coinShine)"/>
+  <circle cx="60" cy="60" r="48" fill="none" stroke="#92400e" stroke-width="1.5" opacity="0.4"/>
+  <text x="60" y="50" text-anchor="middle" font-family="Arial, sans-serif" font-size="20" font-weight="800" fill="#78350f" opacity="0.85">FAUCET</text>
+  <text x="60" y="76" text-anchor="middle" font-family="Arial, sans-serif" font-size="28" font-weight="900" fill="#78350f">FCX</text>
+  <ellipse cx="42" cy="38" rx="18" ry="10" fill="#fffbeb" opacity="0.25" transform="rotate(-25 42 38)"/>
+</svg>

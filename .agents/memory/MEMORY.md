@@ -1,0 +1,6 @@
+- [FaucetX Pay Wallet](faucetx-pay.md) — Premium wallet system with send/request/swap/crypto tabs, contacts, QR, realtime, and admin swap approval.
+- [Supabase Replit secrets](supabase-replit-secrets.md) — Keep Supabase database access in a project-specific secret because Replit reserves DATABASE_URL.
+- [Supabase Node runtime](supabase-node-runtime.md) — Keep the server on Node 22+ because current Supabase clients require native WebSocket support.
+- [Vercel runtime declaration](vercel-runtime.md) — Set Node compatibility through package.json engines; explicit runtime entries in vercel.json trigger Vercel parser failures.
+- [Supabase migration drift](supabase-migration-drift.md) — Verify live RPCs, columns, constraints, and RLS because recorded migration history can diverge from repository files.
+- [Supabase Edge service auth](supabase-edge-service-auth.md) — Trust a gateway-validated service-role claim; service-key representations can differ across runtimes.

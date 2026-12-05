@@ -1,0 +1,15 @@
+{
+  "version": 2,
+  "buildCommand": "pnpm build",
+  "env": [
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "SUPABASE_DATABASE_URL",
+    "NODE_ENV"
+  ],
+  "functions": {
+    "dist/index.mjs": {
+      "maxDuration": 60,
+      "memory": 1024
+    }
+  }
+}

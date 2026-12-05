@@ -1,0 +1,14 @@
+[functions.cpx-research-postback]
+verify_jwt = false
+
+[functions.daily-missions]
+verify_jwt = false
+
+[functions.telegram-bot-campaign]
+verify_jwt = false
+
+[functions.telegram-channel-campaign]
+verify_jwt = false
+
+[functions.admin-telegram-broadcast]
+verify_jwt = false

@@ -1,0 +1,26 @@
+import { Router, type IRouter } from "express";
+import healthRouter from "./health.js";
+import telegramRouter from "./telegram.js";
+import adminRouter from "./admin.js";
+import depositRouter from "./deposit.js";
+import telegramWebhookRouter from "./telegram-webhook.js";
+import monetagRouter from "./monetag.js";
+import offerwallmeRouter from "./offerwallme.js";
+import tasksRouter from "./tasks.js";
+import completeTaskRouter from "./complete-task.js";
+import adsgramCallbackRouter from "./adsgram-callback.js";
+
+const router: IRouter = Router();
+
+router.use(healthRouter);
+router.use(telegramRouter);
+router.use(adminRouter);
+router.use(depositRouter);
+router.use(telegramWebhookRouter);
+router.use(monetagRouter);
+router.use(offerwallmeRouter);
+router.use(tasksRouter);
+router.use(completeTaskRouter);
+router.use(adsgramCallbackRouter);
+
+export default router;

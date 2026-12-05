@@ -1,0 +1,42 @@
+modules = ["web", "python-base-3.13", "nodejs-22"]
+
+[deployment]
+router = "application"
+deploymentTarget = "autoscale"
+
+[deployment.postBuild]
+args = ["pnpm", "store", "prune"]
+env = { "CI" = "true" }
+
+[[workflows.workflow]]
+name = "Project"
+mode = "parallel"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "workflow.run"
+args = "artifacts/api-server: API Server"
+
+[[workflows.workflow.tasks]]
+task = "workflow.run"
+args = "artifacts/faucetx: web"
+
+[workflows]
+
+[agent]
+stack = "PNPM_WORKSPACE"
+expertMode = true
+
+[postMerge]
+path = "scripts/post-merge.sh"
+timeoutMs = 120000
+
+[nix]
+channel = "stable-25_05"
+
+[userenv]
+
+[userenv.shared]
+PUBLIC_APP_URL = "https://faucet-x-x-main-01-zip--michblox001.replit.app"
+VITE_SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imxwd2p5b3drcHd6aHZtdW9paXJ0Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODI2NjI0NzIsImV4cCI6MjA5ODIzODQ3Mn0.95ZR5WTBfv0K5oLvzewXisphArl_Z7qEYiHWnIuxY9I"
+VITE_SUPABASE_URL = "https://lpwjyowkpwzhvmuoiirt.supabase.co"

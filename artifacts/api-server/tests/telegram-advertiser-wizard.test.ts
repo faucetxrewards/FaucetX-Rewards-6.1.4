@@ -1,0 +1,290 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  nextTelegramAdvertiserStep,
+  matchesTestedTelegramBotIntegration,
+  parseTelegramAdvertiserBotLink,
+  parseTelegramAdvertiserCallback,
+  parseTelegramAdvertiserResponse,
+  parseTelegramAdvertiserSkipCallback,
+  previousTelegramAdvertiserStep,
+  skippedTelegramAdvertiserDraft,
+} from "../src/lib/telegram-advertiser-validation.ts";
+import {
+  telegramAdvertiserCampaignList,
+  telegramAdvertiserAdminVerificationMessage,
+  telegramAdvertiserReviewKeyboard,
+  telegramAdvertiserSummary,
+} from "../src/lib/telegram-advertiser-format.ts";
+import { parseTelegramBotLink } from "../../../supabase/functions/_shared/telegram-bot-campaign.ts";
+
+test("campaign wizard validates destination, budget, retention and targeting inputs", () => {
+  assert.deepEqual(parseTelegramAdvertiserResponse("destination_url", "https://t.me/ValidBot", "bot"), {
+    key: "destination_url",
+    value: "https://t.me/ValidBot",
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("destination_url", "@ValidBot", "bot")), /Bot link/);
+  assert.deepEqual(parseTelegramAdvertiserResponse("countries", "us, gb"), {
+    key: "countries",
+    value: ["US", "GB"],
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("countries", "USA")), /country codes/);
+  assert.deepEqual(parseTelegramAdvertiserResponse("devices", "mobile,tablet"), {
+    key: "devices",
+    value: ["mobile", "tablet"],
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("devices", "server")), /mobile, desktop/);
+  assert.deepEqual(parseTelegramAdvertiserResponse("retention_hours", "48"), {
+    key: "retention_hours",
+    value: 48,
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("retention_hours", "1.5")), /whole number/);
+  assert.deepEqual(parseTelegramAdvertiserResponse("budget_usd", "12.5"), {
+    key: "budget_usd",
+    value: 12.5,
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("budget_usd", "NaN")), /positive USD/);
+  assert.match(String(parseTelegramAdvertiserResponse("expires_at", "2027-02-31")), /valid future date/);
+  assert.match(String(parseTelegramAdvertiserResponse("countries", "none")), /2-letter country codes/);
+  assert.match(String(parseTelegramAdvertiserResponse("devices", "none")), /mobile, desktop/);
+  assert.match(String(parseTelegramAdvertiserResponse("expires_at", "none")), /YYYY-MM-DD/);
+});
+
+test("Bot destinations accept only canonical Bot links and normalize the username", () => {
+  assert.deepEqual(parseTelegramAdvertiserBotLink("https://t.me/ValidBot?start=abc_1"), {
+    username: "ValidBot",
+    url: "https://t.me/ValidBot?start=abc_1",
+  });
+  for (const value of [
+    "https://t.me/ValidChannel",
+    "https://t.me/ValidGroup",
+    "https://t.me/+InviteCode123",
+    "https://example.com/ValidBot",
+    "https://t.me/ValidBot/extra",
+    "https://t.me/ValidBot?start=",
+    "https://t.me:8443/ValidBot",
+    "not a url",
+  ]) {
+    assert.equal(parseTelegramAdvertiserBotLink(value), null, value);
+    assert.match(String(parseTelegramAdvertiserResponse("destination_url", value, "bot")), /Only a Telegram Bot link/);
+  }
+  assert.equal(parseTelegramBotLink("https://t.me/ValidChannel"), null);
+  assert.equal(parseTelegramBotLink("https://t.me/+InviteCode123"), null);
+  assert.equal(parseTelegramBotLink("https://example.com/ValidBot"), null);
+  assert.equal(parseTelegramBotLink("https://t.me:8443/ValidBot"), null);
+  assert.equal(parseTelegramBotLink("https://t.me/ValidBot")?.username, "ValidBot");
+});
+
+test("Bot campaign selection requires the advertiser's active tested integration to match", () => {
+  const activeTested = {
+    advertiser_id: "advertiser-1",
+    bot_username: "ValidBot",
+    status: "active",
+    last_tested_at: "2026-12-01T10:00:00.000Z",
+  };
+  assert.equal(matchesTestedTelegramBotIntegration(activeTested, "validbot", "advertiser-1"), true);
+  assert.equal(matchesTestedTelegramBotIntegration(activeTested, "OtherBot", "advertiser-1"), false);
+  assert.equal(matchesTestedTelegramBotIntegration({ ...activeTested, status: "inactive" }, "ValidBot", "advertiser-1"), false);
+  assert.equal(matchesTestedTelegramBotIntegration({ ...activeTested, last_tested_at: null }, "ValidBot", "advertiser-1"), false);
+  assert.equal(matchesTestedTelegramBotIntegration(activeTested, null, "advertiser-1"), false);
+  assert.equal(matchesTestedTelegramBotIntegration(activeTested, "ValidBot", "another-advertiser"), false);
+});
+
+test("optional wizard skips save explicit no-retention and unrestricted targeting values", () => {
+  assert.deepEqual(skippedTelegramAdvertiserDraft("retention_hours", { retention_hours: 12 }), {
+    retention_hours: null,
+    retention_required: false,
+  });
+  assert.deepEqual(skippedTelegramAdvertiserDraft("countries", { countries: ["US"] }), { countries: [] });
+  assert.deepEqual(skippedTelegramAdvertiserDraft("devices", { devices: ["mobile"] }), { devices: [] });
+  assert.deepEqual(skippedTelegramAdvertiserDraft("expires_at", { expires_at: "2027-01-01" }), { expires_at: null });
+  assert.equal(skippedTelegramAdvertiserDraft("title", {}), null);
+});
+
+test("Skip callbacks are compact and reject malformed or unknown actions", () => {
+  const wizardId = "01234567-89ab-cdef-0123-456789abcdef";
+  assert.deepEqual(parseTelegramAdvertiserSkipCallback(`adw:${wizardId}:42:r`), {
+    wizardId,
+    version: 42,
+    step: "retention_hours",
+  });
+  assert.equal(parseTelegramAdvertiserSkipCallback(`adw:${wizardId}:42:x`), null);
+  assert.equal(parseTelegramAdvertiserSkipCallback(`adw:${wizardId}:42:r:extra`), null);
+});
+
+test("review callback actions keep submission and draft saving separate", () => {
+  const wizardId = "01234567-89ab-cdef-0123-456789abcdef";
+  const keyboard = telegramAdvertiserReviewKeyboard(wizardId, 42);
+  assert.equal(keyboard.inline_keyboard.length, 1);
+  assert.deepEqual(keyboard.inline_keyboard[0]?.map((button) => button.text), [
+    "🚀 Submit Campaign",
+    "💾 Save as Draft",
+  ]);
+  assert.deepEqual(
+    keyboard.inline_keyboard[0]?.map((button) => button.callback_data),
+    [`adw:${wizardId}:42:submit`, `adw:${wizardId}:42:draft`],
+  );
+  assert.deepEqual(parseTelegramAdvertiserCallback(`adw:${wizardId}:42:submit`), {
+    wizardId,
+    version: 42,
+    action: "submit",
+  });
+  assert.deepEqual(parseTelegramAdvertiserCallback(`adw:${wizardId}:42:draft`), {
+    wizardId,
+    version: 42,
+    action: "draft",
+  });
+  assert.equal(parseTelegramAdvertiserCallback(`adw:${wizardId}:42:submit:again`), null);
+});
+
+test("admin verification prompt uses and safely escapes the configured FaucetX bot identity", () => {
+  const prompt = telegramAdvertiserAdminVerificationMessage("FaucetX_Bot");
+  assert.match(prompt, /<code>@FaucetX_Bot<\/code>/);
+  assert.match(prompt, /membership status/);
+  assert.match(prompt, /does not need permission to post/);
+  assert.match(telegramAdvertiserAdminVerificationMessage("<bot>"), /&lt;bot&gt;/);
+});
+
+test("campaign summary is HTML-formatted, escapes advertiser content, and marks optional fields", () => {
+  const wizard = {
+    id: "01234567-89ab-cdef-0123-456789abcdef",
+    step: "review",
+    version: 3,
+    campaign_type: "channel" as const,
+    draft: {},
+  };
+  const escaped = telegramAdvertiserSummary(wizard, {
+    title: '<Sale & "Save">',
+    description: "A useful description <script>alert(1)</script>",
+    destination_url: "https://t.me/Shop?start=a&b",
+    instructions: "Join <b>our channel</b>",
+    budget_usd: 25,
+    retention_required: false,
+    countries: [],
+    devices: [],
+    expires_at: null,
+  });
+  assert.match(escaped, /<b>🔎 Channel campaign review<\/b>/);
+  assert.match(escaped, /<b>Campaign title:<\/b> &lt;Sale &amp; &quot;Save&quot;&gt;/);
+  assert.match(escaped, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(escaped, /https:\/\/t\.me\/Shop\?start=a&amp;b/);
+  assert.match(escaped, /No retention requirement — reward after successful membership verification/);
+  assert.match(escaped, /<b>Geography:<\/b> Worldwide/);
+  assert.match(escaped, /<b>Devices:<\/b> All supported devices/);
+  assert.match(escaped, /<b>Expiry:<\/b> No scheduled end date/);
+  assert.doesNotMatch(escaped, /<script>|<b>our channel<\/b>/);
+
+  const botSummary = telegramAdvertiserSummary(
+    { ...wizard, campaign_type: "bot" },
+    {
+      title: "Bot campaign",
+      description: "Promote our bot",
+      destination_url: "https://t.me/ShopBot",
+      instructions: "Start the bot",
+      objective: "start_bot",
+      integration_username: "ShopBot",
+      budget_usd: 10,
+    },
+  );
+  assert.match(botSummary, /<b>Objective:<\/b> start_bot/);
+  assert.match(botSummary, /<b>Integration:<\/b> @ShopBot/);
+  assert.doesNotMatch(botSummary, /Retention:/);
+
+  const groupSummary = telegramAdvertiserSummary(
+    { ...wizard, campaign_type: "group" },
+    {
+      title: "Community group",
+      description: "Promote our community",
+      destination_url: "https://t.me/Community",
+      group_chat_id: "-10012345",
+      instructions: "Join the group",
+      retention_hours: 24,
+      countries: ["US", "GB"],
+      devices: ["mobile"],
+      budget_usd: 40,
+      expires_at: "2027-01-02T23:59:59.000Z",
+    },
+  );
+  assert.match(groupSummary, /<b>Group ID:<\/b> <code>-10012345<\/code>/);
+  assert.match(groupSummary, /<b>Retention:<\/b> 24 hours/);
+  assert.match(groupSummary, /<b>Geography:<\/b> US, GB/);
+  assert.match(groupSummary, /<b>Devices:<\/b> mobile/);
+  assert.match(groupSummary, /<b>Expiry:<\/b> 2027-01-02 UTC/);
+});
+
+test("My Ads shows a truthful empty state and escapes campaign details/status", () => {
+  const empty = telegramAdvertiserCampaignList([], []);
+  assert.match(empty, /<b>📁 My Ads<\/b>/);
+  assert.match(empty, /no campaigns in this category yet/);
+
+  const list = telegramAdvertiserCampaignList(
+    [{
+      task_id: "task-1",
+      campaign_type: "channel",
+      budget_usd: 25,
+      retention_hours: 12,
+      channel_url: "https://t.me/Promo?start=a&b",
+    }],
+    [{
+      id: "task-1",
+      title: "<Promo & Win>",
+      status: "pending_approval",
+      created_at: "2026-12-01T10:00:00.000Z",
+    }],
+  );
+  assert.match(list, /&lt;Promo &amp; Win&gt;/);
+  assert.match(list, /<b>Status:<\/b> Pending approval/);
+  assert.match(list, /<b>Budget:<\/b> \$25 USD/);
+  assert.match(list, /<b>Retention:<\/b> 12 hours/);
+  assert.match(list, /start=a&amp;b/);
+  assert.doesNotMatch(list, /<Promo|<b>Win/);
+});
+
+test("channel and group wizards collect separate destination requirements", () => {
+  assert.equal(nextTelegramAdvertiserStep("channel", "destination_url", {}), "instructions");
+  assert.equal(nextTelegramAdvertiserStep("group", "destination_url", {}), "group_chat_id");
+  assert.equal(nextTelegramAdvertiserStep("group", "group_chat_id", {}), "instructions");
+  assert.equal(nextTelegramAdvertiserStep("channel", "expires_at", {}), "verify_admin");
+  assert.equal(nextTelegramAdvertiserStep("group", "expires_at", {}), "verify_admin");
+  assert.equal(previousTelegramAdvertiserStep("channel", "review", {}), "verify_admin");
+});
+
+test("channel and group progress from skipped end date through administrator verification", () => {
+  for (const campaignType of ["channel", "group"] as const) {
+    const withoutEndDate = skippedTelegramAdvertiserDraft("expires_at", {
+      destination_url: "https://t.me/faucetxcommunity",
+      group_chat_id: "-1001234567890",
+      expires_at: "2027-01-01",
+    });
+    assert.ok(withoutEndDate);
+    assert.equal(withoutEndDate.expires_at, null);
+    assert.equal(nextTelegramAdvertiserStep(campaignType, "expires_at", withoutEndDate), "verify_admin");
+    assert.equal(nextTelegramAdvertiserStep(campaignType, "verify_admin", withoutEndDate), "review");
+  }
+});
+
+test("resume callback stays bound to its campaign draft ID and version", () => {
+  const wizardId = "01234567-89ab-cdef-0123-456789abcdef";
+  assert.deepEqual(parseTelegramAdvertiserCallback(`adw:${wizardId}:8:resume`), {
+    wizardId,
+    version: 8,
+    action: "resume",
+  });
+});
+
+test("Bot objective skips only advertiser action details when not required", () => {
+  assert.equal(
+    nextTelegramAdvertiserStep("bot", "objective", { objective: "start_bot" }),
+    "integration_id",
+  );
+  assert.equal(
+    nextTelegramAdvertiserStep("bot", "objective", { objective: "advertiser_action" }),
+    "action_description",
+  );
+  assert.equal(
+    nextTelegramAdvertiserStep("bot", "action_description", { objective: "advertiser_action" }),
+    "integration_id",
+  );
+  assert.equal(previousTelegramAdvertiserStep("bot", "integration_id", { objective: "advertiser_action" }), "action_description");
+  assert.equal(previousTelegramAdvertiserStep("bot", "integration_id", { objective: "start_bot" }), "objective");
+});

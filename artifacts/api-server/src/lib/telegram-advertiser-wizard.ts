@@ -1,0 +1,900 @@
+import { getAdminClient } from "./supabaseAdmin.js";
+import { telegramInternalServiceOptions } from "./telegram-internal-service.js";
+import { logger } from "./logger.js";
+import { sendTelegramCampaignMessage } from "./telegram-bot.js";
+import {
+  makeTelegramCampaignDiagnosticError,
+  newTelegramCampaignRequestId,
+  safeTelegramCampaignDiagnosticLog,
+  telegramCampaignDiagnostic,
+} from "./telegram-campaign-diagnostics.js";
+import { sendTelegramMessage } from "./telegram-bot.js";
+import {
+  campaignStatusLabel,
+  escapeTelegramHtml as escapeHtml,
+  formatCampaignDate,
+  telegramAdvertiserAdminVerificationMessage,
+  telegramAdvertiserCampaignList,
+  telegramAdvertiserDraftLabel,
+  telegramAdvertiserReviewKeyboard,
+  telegramAdvertiserSummary,
+} from "./telegram-advertiser-format.js";
+import {
+  nextTelegramAdvertiserStep,
+  matchesTestedTelegramBotIntegration,
+  parseTelegramAdvertiserCallback,
+  parseTelegramAdvertiserBotLink,
+  parseTelegramAdvertiserResponse,
+  previousTelegramAdvertiserStep,
+  skippedTelegramAdvertiserDraft,
+  telegramAdvertiserSkipCode,
+} from "./telegram-advertiser-validation.js";
+import {
+  telegramAdvertiserMenu,
+  telegramMyAdsComingSoon,
+  telegramMyAdsMenu,
+} from "./telegram-advertiser-menu.js";
+
+type JsonRecord = Record<string, unknown>;
+type Wizard = {
+  id: string;
+  telegram_user_id: number;
+  step: string;
+  draft: JsonRecord;
+  version: number;
+  campaign_type: "channel" | "group" | "bot";
+};
+
+const controls = {
+  keyboard: [["🔙 Back", "❌ Cancel"], ["🏠 Home"]],
+  resize_keyboard: true as const,
+  is_persistent: true as const,
+};
+const integrationControls = {
+  keyboard: [["🛠 Create Setup Challenge"], ["🔙 Back", "❌ Cancel"], ["🏠 Home"]],
+  resize_keyboard: true as const,
+  is_persistent: true as const,
+};
+
+const prompts: Record<string, string> = {
+  title: "<b>✏️ Campaign title</b>\n\n<i>Choose a clear name that helps you recognize this campaign.</i>\n\nEnter 3–80 characters.",
+  description: "<b>📝 Campaign description</b>\n\n<i>Explain what your campaign promotes in a concise, advertiser-friendly way.</i>\n\nEnter 10–300 characters.",
+  destination_url: "<b>🔗 Telegram destination</b>\n\n<i>Send the public Telegram channel or group link that participants should visit.</i>\n\nUse a link such as <code>https://t.me/YourCommunity</code>. Private groups also require their numeric group ID in the next step.",
+  group_chat_id: "<b>🆔 Group ID</b>\n\n<i>This helps FaucetX verify membership in the correct group.</i>\n\nEnter the numeric Telegram group or supergroup ID.",
+  instructions: "<b>📋 Participant instructions</b>\n\n<i>Tell participants exactly what to do after opening your destination.</i>\n\nEnter 3–1,000 characters.",
+  retention_hours: "<b>⏱ Membership retention</b>\n\n<i>Choose how long participants must remain members before receiving a reward.</i>\n\nEnter a whole number within the configured range, or tap <b>⏭️ Skip</b> for no retention requirement. Eligible participants can receive a reward only after successful server-side membership verification.",
+  objective: "<b>🎯 Bot campaign objective</b>\n\n<i>Tell participants what interaction to complete with your bot.</i>\n\nSend one option exactly:\n<code>start_bot</code> — start your bot\n<code>complete_interaction</code> — complete an interaction\n<code>advertiser_action</code> — follow your custom instructions",
+  action_description: "<b>📋 Bot interaction instructions</b>\n\n<i>Describe the specific action participants must complete in your bot.</i>\n\nEnter 3–500 characters.",
+  integration_id: "<b>🔐 Verify your bot integration</b>\n\n<i>Only an active, tested integration that you own and that matches the submitted bot link can be used.</i>\n\nSend <code>LIST</code> to see matching integrations, or choose <b>🛠 Create Setup Challenge</b> to connect your bot securely. Never send a bot token or secret in Telegram.",
+  budget_usd: "<b>💰 Campaign budget</b>\n\n<i>Choose the total budget for this campaign.</i>\n\nEnter an amount in USD. FaucetX checks configured budget limits and available advertiser funds before submission.",
+  countries: "<b>🌍 Geography targeting</b>\n\n<i>Choose the countries where you want your campaign to appear.</i>\n\nEnter 2-letter country codes separated by commas.\nExamples: <code>US,GB</code> or <code>NG,GH,KE</code>.\n\nTap <b>⏭️ Skip</b> for worldwide targeting.",
+  devices: "<b>📱 Device targeting</b>\n\n<i>Choose which supported devices can see your campaign.</i>\n\nEnter <code>mobile</code>, <code>desktop</code> and/or <code>tablet</code>, separated by commas.\nExample: <code>mobile,desktop</code>.\n\nTap <b>⏭️ Skip</b> to allow all supported devices.",
+  expires_at: "<b>📅 Campaign end date</b>\n\n<i>Choose when your campaign should stop accepting participants.</i>\n\nEnter a date in <code>YYYY-MM-DD</code> format, or tap <b>⏭️ Skip</b> for no scheduled end date.",
+  review: "<b>🔎 Review your campaign</b>\n\n<i>Check the details below, then choose Submit Campaign or Save as Draft.</i>",
+};
+const unrelatedNavigation = new Set([
+  "🏠 Home",
+  "💰 Balance",
+  "👥 Referral",
+  "💸 Start Earning",
+  "📢 Join chats",
+  "🤖 Message Bot",
+  "📊 Ads",
+  "📣 New Chats Ad",
+  "📢 New Chats Ad",
+  "➕ New Ad",
+  "📁 My Ads",
+  "📊 My Ads",
+  "🔙 Back to Ads",
+  "🔙 Back to New Ad",
+  "🔙 Back to New Chats Ad",
+  "📄 New Post Ad",
+  "💻 New Surf Ad",
+  "🎥 New Video Ad",
+  "👨‍💻 New Micro Ad",
+  "🖼️ New Banner Ad",
+]);
+
+function isRecord(value: unknown): value is JsonRecord {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function controlsForStep(step: string) {
+  return step === "integration_id" ? integrationControls : controls;
+}
+
+function previousStep(wizard: Wizard): string {
+  return previousTelegramAdvertiserStep(wizard.campaign_type, wizard.step, wizard.draft);
+}
+
+function stepMarkup(wizard: Wizard) {
+  if (wizard.step === "review") {
+    return {
+      replyMarkup: telegramAdvertiserReviewKeyboard(wizard.id, wizard.version),
+    };
+  }
+  if (wizard.step === "verify_admin") {
+    return {
+      replyMarkup: {
+        inline_keyboard: [
+          [{ text: "✅ Verify", callback_data: `adw:${wizard.id}:${wizard.version}:verify` }],
+          [
+            { text: "🔙 Back", callback_data: `adw:${wizard.id}:${wizard.version}:back` },
+            { text: "❌ Cancel", callback_data: `adw:${wizard.id}:${wizard.version}:cancel` },
+          ],
+        ],
+      },
+    };
+  }
+  const code = telegramAdvertiserSkipCode(wizard.step);
+  if (!code) return { replyMarkup: controlsForStep(wizard.step) };
+  return {
+    replyMarkup: {
+      inline_keyboard: [[{
+        text: "⏭️ Skip",
+        callback_data: `adw:${wizard.id}:${wizard.version}:${code}`,
+      }]],
+    },
+  };
+}
+
+async function sendWizardStep(
+  chatId: number,
+  linked: NonNullable<Awaited<ReturnType<typeof identity>>>,
+  wizard: Wizard,
+  prefix = "",
+  requestId?: string,
+): Promise<void> {
+  const text = wizard.step === "review"
+    ? telegramAdvertiserSummary(wizard, wizard.draft)
+    : wizard.step === "verify_admin"
+      ? await adminVerificationPrompt(linked, wizard, requestId)
+      : await promptForStep(linked, wizard);
+  if (wizard.campaign_type === "channel" || wizard.campaign_type === "group") {
+    await sendTelegramCampaignMessage(chatId, `${prefix}${text}`, stepMarkup(wizard));
+  } else {
+    await sendTelegramMessage(chatId, `${prefix}${text}`, stepMarkup(wizard));
+  }
+  if (wizard.step === "verify_admin") {
+    logger.info({ request_id: requestId, stage: "campaign_setup_prompt_sent", action: "telegram_wizard_bot_identity" }, "Telegram campaign setup prompt sent");
+  }
+}
+
+async function promptForStep(
+  linked: NonNullable<Awaited<ReturnType<typeof identity>>>,
+  wizard: Wizard,
+): Promise<string> {
+  if (wizard.step === "retention_hours") {
+    const { data, error } = await linked.admin.from("platform_settings")
+      .select("telegram_channel_min_retention_hours,telegram_channel_max_retention_hours")
+      .eq("id", 1).maybeSingle();
+    if (error || !data) throw new Error("Unable to load current Telegram campaign limits.");
+    return `<b>⏱ Membership retention</b>\n\n<i>Choose how long participants must remain members before receiving a reward.</i>\n\nEnter a whole number from <code>${escapeHtml(data.telegram_channel_min_retention_hours)}</code> to <code>${escapeHtml(data.telegram_channel_max_retention_hours)}</code> hours, or tap <b>⏭️ Skip</b> for no retention requirement. Eligible participants can receive a reward only after successful server-side membership verification.`;
+  }
+  if (wizard.step === "budget_usd") {
+    const { data, error } = await linked.admin.from("platform_settings")
+      .select("telegram_channel_min_budget_usd,telegram_channel_max_budget_usd")
+      .eq("id", 1).maybeSingle();
+    if (error || !data) throw new Error("Unable to load current Telegram campaign limits.");
+    return `<b>💰 Campaign budget</b>\n\n<i>Choose the total budget for this campaign.</i>\n\nEnter an amount from <code>$${escapeHtml(data.telegram_channel_min_budget_usd)}</code> to <code>$${escapeHtml(data.telegram_channel_max_budget_usd)}</code> USD. FaucetX checks available advertiser funds and participant limits at submission.`;
+  }
+  if (wizard.step === "integration_id") {
+    return `<b>⏳ Status: Awaiting advertiser integration</b>\n\n${prompts.integration_id}`;
+  }
+  if (wizard.campaign_type === "bot" && wizard.step === "destination_url") {
+    return botLinkPrompt();
+  }
+  return prompts[wizard.step] ?? prompts.title;
+}
+
+async function adminVerificationPrompt(
+  linked: NonNullable<Awaited<ReturnType<typeof identity>>>,
+  wizard: Wizard,
+  requestId = newTelegramCampaignRequestId(),
+): Promise<string> {
+  const action = "telegram_wizard_bot_identity";
+  const functionName = "telegram-channel-campaign";
+  logger.info({ request_id: requestId, stage: "bot_identity_action_started", action, function_name: functionName }, "Telegram campaign bot identity action started");
+  let options: ReturnType<typeof telegramInternalServiceOptions>;
+  try {
+    options = telegramInternalServiceOptions({
+      action: "telegram_wizard_bot_identity",
+      telegram_user_id: wizard.telegram_user_id,
+      wizard_id: wizard.id,
+    }, undefined, requestId);
+  } catch (error) {
+    throw await makeTelegramCampaignDiagnosticError(error, {
+      stage: "internal_authentication_configuration",
+      action,
+      functionName,
+      requestId,
+    });
+  }
+  logger.info({
+    request_id: requestId,
+    stage: "internal_authentication_request_prepared",
+    action,
+    function_name: functionName,
+    internal_secret_header_present: Boolean(options.headers["x-faucetx-internal-secret"]),
+  }, "Telegram campaign internal request prepared");
+  logger.info({ request_id: requestId, stage: "edge_function_invocation_started", action, function_name: functionName }, "Telegram campaign Edge Function invocation started");
+  let invocation: Awaited<ReturnType<typeof linked.admin.functions.invoke>>;
+  try {
+    invocation = await linked.admin.functions.invoke(functionName, options);
+  } catch (error) {
+    throw await makeTelegramCampaignDiagnosticError(error, {
+      stage: "edge_function_invocation",
+      action,
+      functionName,
+      requestId,
+    });
+  }
+  const { data, error } = invocation;
+  const status = error && typeof error === "object" && "context" in error &&
+      error.context instanceof Response
+    ? error.context.status
+    : 200;
+  logger.info({ request_id: requestId, stage: "edge_function_response_received", action, function_name: functionName, http_status: status }, "Telegram campaign Edge Function response received");
+  if (error) {
+    const diagnostic = await telegramCampaignDiagnostic(error, {
+      stage: "bot_identity_retrieval",
+      action,
+      functionName,
+      requestId,
+    });
+    logger.error(safeTelegramCampaignDiagnosticLog(diagnostic), "Telegram campaign bot identity retrieval failed");
+    throw await makeTelegramCampaignDiagnosticError(error, {
+      stage: "bot_identity_retrieval",
+      action,
+      functionName,
+      requestId,
+    });
+  }
+  if (!isRecord(data) || data.success !== true ||
+      typeof data.bot_username !== "string" ||
+      !/^[A-Za-z0-9_]{5,32}$/.test(data.bot_username)) {
+    const responseStatus = isRecord(data) && typeof data.http_status === "number"
+      ? data.http_status
+      : 502;
+    const response = new Response(JSON.stringify(data ?? { error: "Invalid bot identity response." }), {
+      status: responseStatus,
+      headers: { "Content-Type": "application/json" },
+    });
+    const responseError = Object.assign(
+      new Error(isRecord(data) && typeof data.error === "string" ? data.error : "Invalid bot identity response."),
+      { context: response },
+    );
+    throw await makeTelegramCampaignDiagnosticError(responseError, {
+      stage: isRecord(data) && typeof data.stage === "string" ? data.stage : "bot_identity_response_validation",
+      action,
+      functionName,
+      requestId: isRecord(data) && typeof data.request_id === "string" ? data.request_id : requestId,
+    });
+  }
+  logger.info({ request_id: requestId, stage: "bot_identity_retrieved", action, function_name: functionName }, "Telegram campaign bot identity retrieved");
+  return telegramAdvertiserAdminVerificationMessage(data.bot_username);
+}
+
+function botLinkPrompt(): string {
+  return "<b>🤖 Telegram bot link</b>\n\n<i>Send the link of the bot you want to promote.</i>\n\nExample: <code>https://t.me/YourExampleBot</code>\n\nOnly Telegram bot links are accepted. Channel, group and invite links cannot be used here.";
+}
+
+async function identity(telegramId: number) {
+  const admin = getAdminClient();
+  const { data: profile, error } = await admin.from("profiles").select("id").eq("telegram_id", telegramId).maybeSingle();
+  if (error) throw Object.assign(new Error(error.message), {
+    code: error.code,
+    database_code: error.code,
+    database_message: error.message,
+    stage: "profile_lookup",
+  });
+  if (!profile) return null;
+  const { data: advertiser, error: advertiserError } = await admin.from("advertisers")
+    .select("id,status").eq("user_id", profile.id).maybeSingle();
+  if (advertiserError) throw Object.assign(new Error(advertiserError.message), {
+    code: advertiserError.code,
+    database_code: advertiserError.code,
+    database_message: advertiserError.message,
+    stage: "advertiser_lookup",
+  });
+  if (!advertiser || advertiser.status !== "active") return null;
+  return { admin, profileId: profile.id as string, advertiserId: advertiser.id as string };
+}
+
+async function activeWizard(
+  telegramId: number,
+  requestId?: string,
+): Promise<{ identity: NonNullable<Awaited<ReturnType<typeof identity>>>; wizard: Wizard } | null> {
+  const linked = await identity(telegramId);
+  if (!linked) return null;
+  logger.info({ request_id: requestId, stage: "existing_draft_check_started", action: "telegram_wizard_resume" }, "Telegram campaign draft check started");
+  const { data, error } = await linked.admin.from("telegram_advertiser_wizards")
+    .select("id,telegram_user_id,step,draft,version,campaign_type")
+    .eq("profile_id", linked.profileId).eq("telegram_user_id", telegramId)
+    .eq("status", "collecting").gt("expires_at", new Date().toISOString()).maybeSingle();
+  if (error) throw Object.assign(new Error(error.message), {
+    code: error.code,
+    database_code: error.code,
+    database_message: error.message,
+    stage: "draft_recovery",
+  });
+  logger.info({ request_id: requestId, stage: "existing_draft_check_completed", action: "telegram_wizard_resume", draft_found: Boolean(data) }, "Telegram campaign draft check completed");
+  if (!data || !isRecord(data.draft)) return null;
+  return { identity: linked, wizard: data as Wizard };
+}
+
+async function saveWizard(
+  identityData: NonNullable<Awaited<ReturnType<typeof identity>>>,
+  telegramId: number,
+  wizard: Wizard,
+  step: string,
+  draft: JsonRecord,
+): Promise<Wizard> {
+  const { data, error } = await identityData.admin.rpc("save_telegram_advertiser_wizard", {
+    p_profile_id: identityData.profileId,
+    p_telegram_user_id: telegramId,
+    p_wizard_id: wizard.id,
+    p_expected_version: wizard.version,
+    p_step: step,
+    p_draft: draft,
+  });
+  if (error || !isRecord(data)) {
+    throw Object.assign(new Error(error?.message ?? "Unable to save campaign progress. Please retry the current step."), {
+      ...(error?.code ? { code: error.code, database_code: error.code } : {}),
+      ...(error?.message ? { database_message: error.message } : {}),
+      stage: "campaign_progress_save",
+    });
+  }
+  return { ...wizard, step: String(data.step), draft: isRecord(data.draft) ? data.draft : draft, version: Number(data.version) };
+}
+
+async function showCampaignCategory(
+  chatId: number,
+  telegramId: number,
+  category: "chat" | "bot",
+): Promise<void> {
+  const linked = await identity(telegramId);
+  if (!linked) {
+    await sendTelegramMessage(chatId, "<b>🔗 Link your account</b>\n\n<i>Connect your Telegram account to an active FaucetX advertiser account to view your campaigns.</i>");
+    return;
+  }
+  const campaignTypes = category === "chat" ? ["channel", "group"] : ["bot"];
+  const title = category === "chat" ? "📣 My Chat Ads" : "🤖 My Bot Ads";
+  const { data: campaigns, error } = await linked.admin.from("telegram_channel_campaigns")
+    .select("task_id,campaign_type,budget_usd,retention_hours,retention_required,channel_url,bot_objective")
+    .eq("advertiser_id", linked.advertiserId)
+    .in("campaign_type", campaignTypes)
+    .order("created_at", { ascending: false })
+    .limit(20);
+  if (error) throw new Error("Unable to load your campaigns.");
+  const ids = (campaigns ?? []).map((item) => item.task_id);
+  const { data: tasks, error: taskError } = ids.length
+    ? await linked.admin.from("sponsored_tasks")
+      .select("id,title,status,created_at")
+      .eq("advertiser_id", linked.advertiserId)
+      .in("id", ids)
+    : { data: [], error: null };
+  if (taskError) throw new Error("Unable to load your campaign statuses.");
+  await sendTelegramMessage(
+    chatId,
+    telegramAdvertiserCampaignList(campaigns ?? [], tasks ?? [], title),
+    { replyMarkup: telegramMyAdsMenu().replyMarkup },
+  );
+
+  const { data: drafts, error: draftError } = await linked.admin.from("telegram_advertiser_wizards")
+    .select("id,step,draft,version,campaign_type,status")
+    .eq("profile_id", linked.profileId)
+    .eq("telegram_user_id", telegramId)
+    .in("campaign_type", campaignTypes)
+    .in("status", ["saved_draft", "collecting"])
+    .gt("expires_at", new Date().toISOString())
+    .order("updated_at", { ascending: false })
+    .limit(10);
+  if (draftError) throw new Error("Unable to load your saved campaign drafts.");
+  for (const draft of drafts ?? []) {
+    const campaignDraft = isRecord(draft.draft) ? draft.draft : {};
+    const wizardType = String(draft.campaign_type);
+    await sendTelegramMessage(
+      chatId,
+      `${telegramAdvertiserDraftLabel(wizardType, campaignDraft.title)}\n\n<i>Saved campaign setup; not submitted for approval or payment.</i>`,
+      {
+        replyMarkup: {
+          inline_keyboard: [[{
+            text: "✏️ Resume Draft",
+            callback_data: `adw:${draft.id}:${draft.version}:resume`,
+          }]],
+        },
+      },
+    );
+  }
+}
+
+export async function handleTelegramAdvertiserWizard(
+  chatId: number,
+  telegramId: number,
+  rawText: string,
+  requestId = newTelegramCampaignRequestId(),
+): Promise<boolean> {
+  const input = rawText.trim();
+  const type = input === "📢 Channel" ? "channel" : input === "👥 Group" ? "group" : input === "🤖 New Bot Ad" ? "bot" : null;
+  if (type) {
+    if (type === "channel" || type === "group") {
+      logger.info({ request_id: requestId, stage: "channel_wizard_entered", action: "telegram_wizard_start", campaign_type: type }, "Telegram chat campaign wizard entered");
+    }
+    let linked: Awaited<ReturnType<typeof identity>>;
+    try {
+      linked = await identity(telegramId);
+    } catch (error) {
+      if (type === "channel" || type === "group") {
+        throw await makeTelegramCampaignDiagnosticError(error, {
+          stage: "advertiser_identity_lookup",
+          action: "telegram_wizard_start",
+          requestId,
+        });
+      }
+      throw error;
+    }
+    if (!linked) {
+      await sendTelegramMessage(chatId, "<b>🔗 Link your account</b>\n\n<i>Connect your Telegram account to an active FaucetX advertiser account before creating a campaign.</i>");
+      return true;
+    }
+    let active: Awaited<ReturnType<typeof activeWizard>>;
+    try {
+      active = await activeWizard(telegramId, requestId);
+    } catch (error) {
+      if (type === "channel" || type === "group") {
+        throw await makeTelegramCampaignDiagnosticError(error, {
+          stage: error && typeof error === "object" && "stage" in error && typeof error.stage === "string"
+            ? error.stage
+            : "draft_recovery",
+          action: "telegram_wizard_resume",
+          requestId,
+        });
+      }
+      throw error;
+    }
+    if (active) {
+      const current = active.wizard;
+      await sendWizardStep(
+        chatId,
+        active.identity,
+        current,
+        current.campaign_type === type
+          ? `You already have a saved ${type} campaign draft. Resuming it:\n\n`
+          : `Finish or cancel your existing ${current.campaign_type} campaign draft before starting another.\n\n`,
+        requestId,
+      );
+      return true;
+    }
+    const { data, error } = await linked.admin.rpc("start_telegram_advertiser_wizard", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: telegramId,
+      p_campaign_type: type,
+    });
+    if (error || !isRecord(data) || typeof data.wizard_id !== "string") {
+      const startError = error ?? new Error("Unable to start campaign setup.");
+      if (type === "channel" || type === "group") {
+        throw await makeTelegramCampaignDiagnosticError(startError, {
+          stage: "campaign_wizard_start",
+          action: "start_telegram_advertiser_wizard",
+          requestId,
+        });
+      }
+      throw startError;
+    }
+    if (type === "channel" || type === "group") {
+      logger.info({ request_id: requestId, stage: "campaign_wizard_started", action: "start_telegram_advertiser_wizard", campaign_type: type }, "Telegram chat campaign wizard started");
+    }
+    const introduction = `<b>🚀 Set up a ${escapeHtml(type)} campaign</b>\n\n<i>Your progress is saved as you go. Use Back to review an earlier step or Cancel to close this setup without submitting.</i>\n\n${prompts.title}`;
+    if (type === "channel" || type === "group") {
+      await sendTelegramCampaignMessage(chatId, introduction, { replyMarkup: controls });
+    } else {
+      await sendTelegramMessage(chatId, introduction, { replyMarkup: controls });
+    }
+    if (type === "channel" || type === "group") {
+      logger.info({ request_id: requestId, stage: "campaign_setup_prompt_sent", action: "start_telegram_advertiser_wizard", campaign_type: type }, "Telegram campaign setup prompt sent");
+    }
+    return true;
+  }
+
+  if (input === "📁 My Ads" || input === "📊 My Ads") {
+    const linked = await identity(telegramId);
+    if (!linked) {
+      await sendTelegramMessage(chatId, "<b>🔗 Link your account</b>\n\n<i>Connect your Telegram account to an active FaucetX advertiser account to view your campaigns.</i>");
+      return true;
+    }
+    await sendTelegramMessage(chatId, telegramMyAdsMenu().text, {
+      replyMarkup: telegramMyAdsMenu().replyMarkup,
+    });
+    return true;
+  }
+  if (input === "📣 My Chat Ads") {
+    await showCampaignCategory(chatId, telegramId, "chat");
+    return true;
+  }
+  if (input === "🤖 My Bot Ads") {
+    await showCampaignCategory(chatId, telegramId, "bot");
+    return true;
+  }
+  const comingSoonCategories: Record<string, string> = {
+    "📄 My Post Ads": "Post",
+    "🖥️ My Surf Ads": "Surf",
+    "🎥 My Video Ads": "Video",
+    "👨‍💻 My Micro Ads": "Micro",
+    "🖼️ My Banner Ads": "Banner",
+  };
+  if (comingSoonCategories[input]) {
+    const response = telegramMyAdsComingSoon(comingSoonCategories[input]!);
+    await sendTelegramMessage(chatId, response.text, { replyMarkup: response.replyMarkup });
+    return true;
+  }
+
+  const command = input.toLowerCase().split(/\s+/)[0]?.split("@")[0];
+  if (unrelatedNavigation.has(input) || command === "/start" || command === "/balance") {
+    return false;
+  }
+  const active = await activeWizard(telegramId, requestId);
+  if (!active) return false;
+  let { wizard } = active;
+  const { identity: linked } = active;
+  if (input === "🏠 Home") return false;
+  if (input === "❌ Cancel" || input.toLowerCase() === "/cancel") {
+    const { error } = await linked.admin.rpc("cancel_telegram_advertiser_wizard", {
+      p_profile_id: linked.profileId, p_telegram_user_id: telegramId, p_wizard_id: wizard.id,
+    });
+    if (error) throw new Error("Unable to cancel the campaign draft.");
+    await sendTelegramMessage(
+      chatId,
+      "<b>❌ Setup cancelled</b>\n\n<i>This setup is closed and will not resume as an active draft.</i>\n\nNo campaign was submitted. You can start a new campaign whenever you are ready.",
+      { replyMarkup: controls },
+    );
+    return true;
+  }
+  if (input === "🔙 Back" || input.toLowerCase() === "/back") {
+    if (wizard.step === "title") {
+      const { error } = await linked.admin.rpc("cancel_telegram_advertiser_wizard", {
+        p_profile_id: linked.profileId, p_telegram_user_id: telegramId, p_wizard_id: wizard.id,
+      });
+      if (error) throw new Error("Unable to leave campaign setup.");
+      const text = wizard.campaign_type === "bot"
+        ? "<b>↩️ Returned to New Ad</b>\n\n<i>This campaign setup is closed. No campaign was submitted; start a new setup when you are ready.</i>"
+        : "<b>↩️ Returned to Chats Advertising</b>\n\n<i>This campaign setup is closed. No campaign was submitted; choose Channel or Group to start again.</i>";
+      const keyboard = wizard.campaign_type === "bot"
+        ? telegramAdvertiserMenu("➕ New Ad")?.replyMarkup
+        : { keyboard: [["📢 Channel", "👥 Group"], ["🔙 Back to New Ad"], ["🏠 Home"]], resize_keyboard: true as const, is_persistent: true as const };
+      await sendTelegramMessage(chatId, text, keyboard ? { replyMarkup: keyboard } : {});
+      return true;
+    }
+    const draft = { ...wizard.draft };
+    delete draft.admin_verification;
+    wizard = await saveWizard(linked, telegramId, wizard, previousStep(wizard), draft);
+    await sendWizardStep(
+      chatId,
+      linked,
+      wizard,
+      "<b>↩️ Back to the previous step</b>\n\n<i>Your saved campaign details are still available to review.</i>\n\n",
+      requestId,
+    );
+    return true;
+  }
+  if (wizard.step === "integration_id") {
+    const { data: integrations, error } = await linked.admin.from("telegram_bot_integrations")
+      .select("id,advertiser_id,bot_username,status,last_tested_at,affiliate_tracking_status")
+      .eq("advertiser_id", linked.advertiserId).order("created_at", { ascending: false }).limit(20);
+    if (error) throw new Error("Unable to load your Bot integrations.");
+    if (input === "🛠 Create Setup Challenge" || input.toLowerCase() === "setup") {
+      const { data: result, error: challengeError } = await linked.admin.functions.invoke("telegram-bot-campaign", {
+        body: { action: "telegram_create_integration_challenge", telegram_user_id: telegramId },
+      });
+      if (challengeError || !isRecord(result) || result.success !== true ||
+          typeof result.challenge !== "string" || typeof result.expires_at !== "string" ||
+          typeof result.connect_endpoint !== "string") {
+        throw new Error(challengeError?.message ?? "Could not create the Bot integration setup challenge.");
+      }
+      await sendTelegramMessage(
+        chatId,
+        `<b>🔐 Secure bot setup challenge</b>\n\n<i>Share this one-time challenge with your bot developer to connect your integration.</i>\n\n<b>Challenge:</b> <code>${escapeHtml(result.challenge)}</code>\n<b>Expires:</b> ${escapeHtml(formatCampaignDate(result.expires_at))}\n<b>Setup endpoint:</b> <code>${escapeHtml(result.connect_endpoint)}</code>\n\n<u>Never send your bot token or integration secret in Telegram or to FaucetX.</u>\n\nAfter connecting the bot through your own secure backend, run the existing integration test, then send <code>LIST</code>. Your campaign cannot proceed until the integration is active and tested.`,
+        { replyMarkup: integrationControls },
+      );
+      return true;
+    }
+    const submittedBot = parseTelegramAdvertiserBotLink(String(wizard.draft.destination_url ?? ""));
+    const tested = (integrations ?? []).filter((item) =>
+      matchesTestedTelegramBotIntegration(
+        item,
+        submittedBot?.username ?? null,
+        linked.advertiserId,
+      )
+    );
+    if (input.toLowerCase() === "list") {
+      await sendTelegramMessage(chatId, tested.length
+        ? `<b>✅ Matching integrations</b>\n\n${tested.map((item, index) => `${index + 1}. <code>@${escapeHtml(item.bot_username)}</code> — active and tested`).join("\n")}\n\nSend the number of the integration to continue.`
+        : "<b>🔎 No matching integration found</b>\n\n<i>Connect and test this bot through your FaucetX account before continuing.</i>\n\nThe integration must be active, tested and match the bot link you entered.", { replyMarkup: integrationControls });
+      return true;
+    }
+    const index = Number(input) - 1;
+    const selected = tested[index];
+    if (!selected) {
+      await sendTelegramMessage(chatId, "<b>⚠️ Choose a verified integration</b>\n\n<i>Send the number of an active, tested integration matching this bot, or send <code>LIST</code> to view the available match.</i>", { replyMarkup: integrationControls });
+      return true;
+    }
+    const draft = { ...wizard.draft, integration_id: selected.id, integration_username: selected.bot_username, affiliate_tracking_status: selected.affiliate_tracking_status };
+    wizard = await saveWizard(linked, telegramId, wizard, nextTelegramAdvertiserStep(wizard.campaign_type, wizard.step, draft), draft);
+    await sendWizardStep(chatId, linked, wizard, "", requestId);
+    return true;
+  }
+  if (wizard.step === "review") {
+    await sendWizardStep(chatId, linked, wizard, "", requestId);
+    return true;
+  }
+  if (wizard.step === "verify_admin") {
+    await sendWizardStep(chatId, linked, wizard, "", requestId);
+    return true;
+  }
+  if (wizard.campaign_type === "bot" && wizard.step === "destination_url" && input === "Skip") {
+    await sendTelegramMessage(chatId, botLinkPrompt(), { replyMarkup: controls });
+    return true;
+  }
+  const result = parseTelegramAdvertiserResponse(wizard.step, input, wizard.campaign_type);
+  if (typeof result === "string") {
+    await sendTelegramMessage(
+      chatId,
+      `<b>⚠️ Please check this entry</b>\n\n<i>${escapeHtml(result)}</i>\n\nReview the instructions above and try again. Use Back to change the previous step, or Cancel to close this setup.`,
+      { replyMarkup: controls },
+    );
+    return true;
+  }
+  const draft: JsonRecord = {
+    ...wizard.draft,
+    [result.key]: result.value,
+    ...(wizard.step === "retention_hours" ? { retention_required: true } : {}),
+  };
+  delete draft.admin_verification;
+  wizard = await saveWizard(linked, telegramId, wizard, nextTelegramAdvertiserStep(wizard.campaign_type, wizard.step, draft), draft);
+  await sendWizardStep(chatId, linked, wizard, "", requestId);
+  return true;
+}
+
+export async function handleTelegramAdvertiserWizardCallback(
+  callback: { from: { id: number }; data?: string; message?: { chat: { id: number; type: string } } },
+  requestId = newTelegramCampaignRequestId(),
+): Promise<boolean> {
+  const data = callback.data ?? "";
+  if (!data.startsWith("adw:")) return false;
+  const chat = callback.message?.chat;
+  if (!chat || chat.type !== "private" || chat.id !== callback.from.id) return true;
+  const parsed = parseTelegramAdvertiserCallback(data);
+  if (!parsed) {
+    await sendTelegramMessage(chat.id, "<b>⚠️ Campaign action unavailable</b>\n\n<i>This button is invalid or has expired.</i>\n\nUse the latest campaign prompt or My Ads to continue.");
+    return true;
+  }
+  const linked = await identity(callback.from.id);
+  if (!linked) {
+    await sendTelegramMessage(chat.id, "<b>🔗 Link your account</b>\n\n<i>Connect your Telegram account to an active FaucetX advertiser account before continuing.</i>");
+    return true;
+  }
+  const { data: row, error } = await linked.admin.from("telegram_advertiser_wizards")
+    .select("id,telegram_user_id,step,draft,version,campaign_type,status")
+    .eq("id", parsed.wizardId)
+    .eq("profile_id", linked.profileId)
+    .eq("telegram_user_id", callback.from.id)
+    .in("status", "action" in parsed && parsed.action === "resume" ? ["collecting", "saved_draft"] : ["collecting"])
+    .gt("expires_at", new Date().toISOString())
+    .maybeSingle();
+  if (error) throw new Error("Unable to validate this campaign action.");
+  if (!row || !isRecord(row.draft) || row.version !== parsed.version ||
+      ("step" in parsed && row.step !== parsed.step)) {
+    await sendTelegramMessage(chat.id, "<b>⚠️ This campaign button has expired</b>\n\n<i>Your campaign step or draft may have changed.</i>\n\nUse the latest campaign prompt.");
+    return true;
+  }
+  let wizard = row as Wizard & { status: string };
+
+  if ("action" in parsed && parsed.action === "resume") {
+    if (wizard.status === "saved_draft") {
+      const { data: resumed, error: resumeError } = await linked.admin.rpc("resume_telegram_advertiser_wizard", {
+        p_profile_id: linked.profileId,
+        p_telegram_user_id: callback.from.id,
+        p_wizard_id: wizard.id,
+        p_expected_version: wizard.version,
+      });
+      if (resumeError || !isRecord(resumed) || !isRecord(resumed.draft)) {
+        await sendTelegramMessage(chat.id, "<b>⚠️ Draft could not be resumed</b>\n\n<i>Finish or save your current campaign setup, then try again.</i>");
+        return true;
+      }
+      wizard = {
+        ...wizard,
+        step: String(resumed.step),
+        draft: resumed.draft,
+        version: Number(resumed.version),
+        status: "collecting",
+      };
+    }
+    await sendWizardStep(chat.id, linked, wizard, "", requestId);
+    return true;
+  }
+
+  if ("step" in parsed) {
+    const draft = skippedTelegramAdvertiserDraft(wizard.step, wizard.draft);
+    if (!draft) {
+      await sendTelegramMessage(chat.id, "<b>⚠️ Skip is not available</b>\n\n<i>This field must be completed to continue.</i>");
+      return true;
+    }
+    delete draft.admin_verification;
+    const next = nextTelegramAdvertiserStep(wizard.campaign_type, wizard.step, draft);
+    const saved = await saveWizard(linked, callback.from.id, wizard, next, draft);
+    const skippedText: Record<string, string> = {
+      retention_hours: "No retention requirement selected. Eligible participants can receive a reward only after successful server-side membership verification.",
+      countries: "Worldwide targeting selected.",
+      devices: "All supported devices selected.",
+      expires_at: "No scheduled end date selected.",
+    };
+    await sendWizardStep(
+      chat.id,
+      linked,
+      saved,
+      `<b>⏭️ Optional field skipped</b>\n\n<i>${skippedText[wizard.step] ?? "The optional field was skipped."}</i>\n\n`,
+      requestId,
+    );
+    return true;
+  }
+
+  if (parsed.action === "verify") {
+    if (wizard.step !== "verify_admin" || wizard.campaign_type === "bot") {
+      await sendTelegramMessage(chat.id, "<b>⚠️ Verification is not available</b>\n\n<i>Return to the latest campaign setup prompt and retry.</i>");
+      return true;
+    }
+    const { data: result, error: verificationError } = await linked.admin.functions.invoke(
+      "telegram-channel-campaign",
+      telegramInternalServiceOptions({
+        action: "telegram_verify_wizard_admin",
+        telegram_user_id: callback.from.id,
+        wizard_id: wizard.id,
+      }, undefined, requestId),
+    );
+    if (verificationError || !isRecord(result) || result.success !== true ||
+        typeof result.verified_chat_id !== "string" ||
+        typeof result.verified_destination_url !== "string" ||
+        typeof result.verified_at !== "string" ||
+        result.wizard_version !== wizard.version) {
+      const reason = await functionErrorMessage(
+        verificationError,
+        result,
+        "Telegram could not verify this destination. Check the chat and retry.",
+      );
+      await sendTelegramMessage(
+        chat.id,
+        `<b>⚠️ Administrator verification unsuccessful</b>\n\n<i>${escapeHtml(reason)}</i>\n\nAdd the FaucetX bot as an administrator of the exact campaign destination, then tap Verify again.`,
+        stepMarkup(wizard),
+      );
+      return true;
+    }
+    const verifiedDraft = {
+      ...wizard.draft,
+      admin_verification: {
+        wizard_id: wizard.id,
+        chat_id: result.verified_chat_id,
+        destination_url: result.verified_destination_url,
+        group_chat_id: wizard.campaign_type === "group" ? wizard.draft.group_chat_id : null,
+        wizard_version: wizard.version + 1,
+        verified_at: result.verified_at,
+      },
+    };
+    const reviewed = await saveWizard(linked, callback.from.id, wizard, "review", verifiedDraft);
+    await sendWizardStep(
+      chat.id,
+      linked,
+      reviewed,
+      "<b>✅ Administrator Verification Successful</b>\n\n<i>FaucetX confirmed that the bot is an administrator of your channel or group. You can now review your campaign.</i>\n\n",
+      requestId,
+    );
+    return true;
+  }
+
+  if (parsed.action === "submit") {
+    if (wizard.step !== "review") {
+      await sendTelegramMessage(chat.id, "<b>⚠️ Campaign is not ready to submit</b>\n\n<i>Return to the latest campaign review and try again.</i>");
+      return true;
+    }
+    const functionName = wizard.campaign_type === "bot" ? "telegram-bot-campaign" : "telegram-channel-campaign";
+    const submitBody = {
+      action: "telegram_wizard_submit",
+      telegram_user_id: callback.from.id,
+      wizard_id: wizard.id,
+      wizard_version: wizard.version,
+    };
+    const invokeOptions = functionName === "telegram-channel-campaign"
+      ? telegramInternalServiceOptions(submitBody, undefined, requestId)
+      : { body: submitBody };
+    const { data: result, error: submitError } = await linked.admin.functions.invoke(functionName, invokeOptions);
+    if (submitError || !isRecord(result) || result.success !== true ||
+        typeof result.task_id !== "string" || typeof result.status !== "string" ||
+        result.campaign_type !== wizard.campaign_type ||
+        campaignStatusLabel(result.status) === "Status unavailable") {
+      const reason = await functionErrorMessage(
+        submitError,
+        result,
+        "FaucetX could not confirm submission. Check My Ads for the campaign's current status before retrying.",
+      );
+      await sendTelegramMessage(
+        chat.id,
+        `<b>⚠️ Campaign status could not be confirmed</b>\n\n<i>${escapeHtml(reason)}</i>\n\nCheck My Ads before retrying so a successful submission is not duplicated.`,
+        stepMarkup(wizard),
+      );
+      return true;
+    }
+    await sendTelegramMessage(
+      chat.id,
+      `<b>✅ Campaign submitted</b>\n\n<i>Your campaign has entered FaucetX's existing approval and payment process. Submission does not mean it is active.</i>\n\n<b>Status:</b> ${escapeHtml(campaignStatusLabel(result.status))}\n<b>Campaign ID:</b> <code>${escapeHtml(result.task_id)}</code>`,
+      { replyMarkup: telegramMyAdsMenu().replyMarkup },
+    );
+    return true;
+  }
+
+  if (parsed.action === "draft") {
+    if (wizard.step !== "review") {
+      await sendTelegramMessage(chat.id, "<b>⚠️ Draft action is not available</b>\n\n<i>Save from the final campaign review.</i>");
+      return true;
+    }
+    const { data: saved, error: saveError } = await linked.admin.rpc("save_telegram_advertiser_wizard_as_draft", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: callback.from.id,
+      p_wizard_id: wizard.id,
+      p_expected_version: wizard.version,
+    });
+    if (saveError || !isRecord(saved) || saved.success !== true) {
+      await sendTelegramMessage(chat.id, "<b>⚠️ Draft could not be saved</b>\n\n<i>Your campaign remains open. Please retry from the latest review.</i>", stepMarkup(wizard));
+      return true;
+    }
+    await sendTelegramMessage(
+      chat.id,
+      "<b>💾 Draft saved</b>\n\n<i>Your campaign configuration is saved in My Ads. It was not submitted for approval, no payment was charged, and it is not active.</i>",
+      { replyMarkup: telegramMyAdsMenu().replyMarkup },
+    );
+    return true;
+  }
+
+  if (parsed.action === "back") {
+    if (wizard.step === "title") {
+      await sendTelegramMessage(chat.id, "<b>⚠️ There is no earlier setup step</b>\n\n<i>Cancel this setup or continue with the campaign title.</i>", stepMarkup(wizard));
+      return true;
+    }
+    const draft = { ...wizard.draft };
+    delete draft.admin_verification;
+    const previous = await saveWizard(
+      linked,
+      callback.from.id,
+      wizard,
+      previousTelegramAdvertiserStep(wizard.campaign_type, wizard.step, wizard.draft),
+      draft,
+    );
+    await sendWizardStep(chat.id, linked, previous, "", requestId);
+    return true;
+  }
+
+  if (parsed.action === "cancel") {
+    const { error: cancelError } = await linked.admin.rpc("cancel_telegram_advertiser_wizard", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: callback.from.id,
+      p_wizard_id: wizard.id,
+    });
+    if (cancelError) throw new Error("Unable to cancel the campaign draft.");
+    await sendTelegramMessage(chat.id, "<b>❌ Setup cancelled</b>\n\n<i>This setup is closed and was not submitted.</i>", {
+      replyMarkup: controls,
+    });
+    return true;
+  }
+  return true;
+}
+
+async function functionErrorMessage(
+  error: unknown,
+  data: unknown,
+  fallback: string,
+): Promise<string> {
+  if (isRecord(data) && typeof data.error === "string") return data.error;
+  if (isRecord(error) && error.context instanceof Response) {
+    const body = await error.context.clone().json().catch(() => null);
+    if (isRecord(body) && typeof body.error === "string") return body.error;
+  }
+  return fallback;
+}
