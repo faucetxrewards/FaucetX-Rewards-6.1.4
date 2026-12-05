@@ -9,6 +9,7 @@ import offerwallmeRouter from "./offerwallme.js";
 import tasksRouter from "./tasks.js";
 import completeTaskRouter from "./complete-task.js";
 import adsgramCallbackRouter from "./adsgram-callback.js";
+import telegramCampaignNotificationsRouter from "./telegram-campaign-notifications.js";
 
 const router: IRouter = Router();
 
@@ -22,5 +23,6 @@ router.use(offerwallmeRouter);
 router.use(tasksRouter);
 router.use(completeTaskRouter);
 router.use(adsgramCallbackRouter);
+router.use(telegramCampaignNotificationsRouter);
 
 export default router;
