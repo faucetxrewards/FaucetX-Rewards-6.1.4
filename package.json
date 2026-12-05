@@ -17,7 +17,8 @@
   },
   "devDependencies": {
     "prettier": "^3.9.5",
-    "supabase": "^3.4.0",
-    "typescript": "~5.9.3"
+    "supabase": "^3.5.0",
+    "typescript": "~5.9.3",
+    "vercel": "^68.6.0"
   }
 }
