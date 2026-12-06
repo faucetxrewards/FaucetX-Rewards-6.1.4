@@ -10,6 +10,7 @@ import {
   sha256Hex,
   verifyBotCallbackSignature,
 } from "../_shared/telegram-bot-campaign.ts";
+import { notifyTelegramCampaignBudgetPause } from "../_shared/telegram-campaign-notification.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -20,6 +21,7 @@ const corsHeaders = {
 const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? Deno.env.get("VITE_SUPABASE_URL");
 const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 const encryptionKey = Deno.env.get("BOT_INTEGRATION_ENCRYPTION_KEY");
+const telegramBotToken = Deno.env.get("TELEGRAM_BOT_TOKEN");
 
 if (!supabaseUrl || !serviceRoleKey) {
   throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY.");
@@ -130,6 +132,27 @@ async function rpc(name: string, args: JsonObject) {
   const { data, error } = await supabase.rpc(name, args);
   if (error) throw new Error(error.message);
   return data;
+}
+
+async function notifyPausedBotCampaignSession(
+  sessionId: string,
+  result: JsonObject,
+): Promise<void> {
+  if (result.paused_now !== true) return;
+  const { data: session, error } = await supabase.from("task_sessions")
+    .select("task_id")
+    .eq("id", sessionId)
+    .maybeSingle();
+  if (error || !session) {
+    console.error("Unable to resolve Bot campaign session for pause notification", { sessionId, error });
+    return;
+  }
+  await notifyTelegramCampaignBudgetPause(
+    supabase,
+    telegramBotToken,
+    session.task_id,
+    result,
+  );
 }
 
 function requireServiceRole(req: Request) {
@@ -414,6 +437,10 @@ async function handleUserAction(action: string, body: JsonObject, req: Request):
     const integrationId = text(body.integration_id, 64);
     const objective = text(body.objective, 32);
     const budget = Number(body.budget_usd);
+    const advertiserCpcUsd = adminSponsored ? null : Number(body.cpc_usd);
+    const dailyBudgetUsd = adminSponsored || body.daily_budget_usd == null
+      ? null
+      : Number(body.daily_budget_usd);
     const countries = body.country_targeting ?? [];
     const devices = body.device_targeting ?? [];
     if (!title || title.length < 3 || !description || description.length < 10 || !instructions || instructions.length < 3) {
@@ -433,11 +460,53 @@ async function handleUserAction(action: string, body: JsonObject, req: Request):
       }, 400);
     }
     if (!Number.isFinite(budget) || budget <= 0 ||
+      Math.abs(budget * 100_000_000 - Math.round(budget * 100_000_000)) >= 1e-6 ||
       !Array.isArray(countries) || countries.length > 250 ||
       countries.some((country) => typeof country !== "string" || !/^[A-Z]{2}$/.test(country)) ||
       !Array.isArray(devices) || devices.length > 3 ||
       devices.some((device) => !["mobile", "desktop", "tablet"].includes(String(device)))) {
       return json({ success: false, error: "Budget or targeting settings are invalid." }, 400);
+    }
+    if (!adminSponsored && (
+      advertiserCpcUsd === null ||
+      !Number.isFinite(advertiserCpcUsd) ||
+      advertiserCpcUsd < 0.005 ||
+      Math.abs(advertiserCpcUsd * 100_000 - Math.round(advertiserCpcUsd * 100_000)) >= 1e-7
+    )) {
+      return json({ success: false, error: "Advertiser CPC must be at least $0.005 with up to five decimal places." }, 400);
+    }
+    if (!adminSponsored && dailyBudgetUsd !== null && (
+      !Number.isFinite(dailyBudgetUsd) ||
+      dailyBudgetUsd <= 0 ||
+      dailyBudgetUsd > budget ||
+      Math.abs(dailyBudgetUsd * 100_000_000 - Math.round(dailyBudgetUsd * 100_000_000)) >= 1e-6
+    )) {
+      return json({ success: false, error: "Daily budget must be positive, have at most eight decimal places, and not exceed total budget." }, 400);
+    }
+    if (!adminSponsored) {
+      const { data: pricing, error: pricingError } = await supabase.from("platform_settings")
+        .select("telegram_bot_minimum_cpc_usd,telegram_bot_platform_charge_usd,telegram_channel_geography_surcharge_usd")
+        .eq("id", 1)
+        .maybeSingle();
+      if (pricingError) throw new Error("Unable to validate current Telegram Bot campaign pricing.");
+      if (!pricing) throw new Error("Telegram Bot campaign pricing settings are unavailable.");
+      const minimumCpc = Math.max(0.005, Number(pricing.telegram_bot_minimum_cpc_usd));
+      const platformCharge = Number(pricing.telegram_bot_platform_charge_usd);
+      const geographySurcharge = Array.isArray(countries) && countries.length > 0
+        ? Number(pricing.telegram_channel_geography_surcharge_usd)
+        : 0;
+      if (
+        advertiserCpcUsd === null ||
+        advertiserCpcUsd < minimumCpc ||
+        !Number.isFinite(platformCharge) ||
+        platformCharge < 0 ||
+        platformCharge >= advertiserCpcUsd
+      ) {
+        return json({ success: false, error: "Advertiser CPC is below the configured campaign minimum or platform charge." }, 400);
+      }
+      if (dailyBudgetUsd !== null && dailyBudgetUsd < advertiserCpcUsd + geographySurcharge) {
+        return json({ success: false, error: "Daily budget must cover at least one verified completion at the selected CPC." }, 400);
+      }
     }
     const expiresAt = body.expires_at ? text(body.expires_at, 64) : null;
     if (body.expires_at && (!expiresAt || !Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= Date.now())) {
@@ -447,7 +516,7 @@ async function handleUserAction(action: string, body: JsonObject, req: Request):
     const { data, error } = await supabase.rpc(
       adminSponsored
         ? "create_admin_sponsored_telegram_bot_campaign"
-        : "create_telegram_bot_campaign",
+        : "create_telegram_bot_campaign_priced",
       {
       ...(adminSponsored
         ? { p_admin_user_id: user.id }
@@ -462,6 +531,10 @@ async function handleUserAction(action: string, body: JsonObject, req: Request):
       p_action_description: actionDescription,
       p_affiliate_tracking_status: botLink.affiliateReference ? "supported" : "not_configured",
       p_budget_usd: budget,
+      ...(!adminSponsored ? {
+        p_advertiser_cpc_usd: advertiserCpcUsd,
+        p_daily_budget_usd: dailyBudgetUsd,
+      } : {}),
       p_country_targeting: countries,
       p_device_targeting: devices,
       p_expires_at: expiresAt,
@@ -570,6 +643,7 @@ async function handleUserAction(action: string, body: JsonObject, req: Request):
       p_user_id: user.id,
       p_code_hash: await hmacSha256Hex(encryptionKey, code),
     }));
+    await notifyPausedBotCampaignSession(sessionId, result);
     return json(result, result.success === false ? 409 : 200);
   }
 
@@ -769,6 +843,7 @@ async function handleCallback(req: Request, rawBody: string, body: JsonObject): 
     p_telegram_user_id: telegramUserId,
     p_campaign_id: campaignId,
   }));
+  await notifyTelegramCampaignBudgetPause(supabase, telegramBotToken, campaignId, result);
   return json(result, result.success === false ? 409 : 200);
 }
 
@@ -893,6 +968,7 @@ async function handleTelegramTaskAction(
     p_user_id: profile.id,
     p_code_hash: await hmacSha256Hex(encryptionKey, code),
   }));
+  await notifyPausedBotCampaignSession(sessionId, result);
   return json(result);
 }
 

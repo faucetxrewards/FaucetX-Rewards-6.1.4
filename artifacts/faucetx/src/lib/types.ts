@@ -498,6 +498,10 @@ export interface PlatformSettings {
   telegram_channel_user_reward_usd: number;
   telegram_channel_base_commission_usd: number;
   telegram_channel_geography_surcharge_usd: number;
+  telegram_chat_minimum_cpc_usd: number;
+  telegram_chat_platform_charge_usd: number;
+  telegram_bot_minimum_cpc_usd: number;
+  telegram_bot_platform_charge_usd: number;
   telegram_channel_default_retention_hours: number;
   telegram_channel_min_budget_usd: number;
   telegram_channel_max_budget_usd: number;

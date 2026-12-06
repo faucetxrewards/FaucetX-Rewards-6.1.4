@@ -48,11 +48,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   async function fetchSettings() {
-    const { data } = await supabase
-      .from('public_settings_view')
-      .select('*')
-      .maybeSingle();
-    const s = data as PlatformSettings | null;
+    const [publicSettings, campaignPricing] = await Promise.all([
+      supabase.from('public_settings_view').select('*').maybeSingle(),
+      supabase.from('telegram_campaign_pricing_view').select('*').maybeSingle(),
+    ]);
+    if (publicSettings.error || campaignPricing.error) {
+      console.error('Settings lookup failed:', publicSettings.error ?? campaignPricing.error);
+      setSettings(null);
+      return;
+    }
+    const s = publicSettings.data && campaignPricing.data
+      ? { ...publicSettings.data, ...campaignPricing.data } as PlatformSettings
+      : null;
     setSettings(s);
     if (s) configureAds(s);
   }

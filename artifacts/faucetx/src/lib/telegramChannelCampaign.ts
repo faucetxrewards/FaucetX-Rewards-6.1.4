@@ -11,6 +11,18 @@ type ChannelPricingSettings = Pick<
   | 'exchange_rate_fcx_usd'
 >;
 
+type AdvertiserPricingSettings = Pick<
+  PlatformSettings,
+  | 'telegram_chat_minimum_cpc_usd'
+  | 'telegram_chat_platform_charge_usd'
+  | 'telegram_bot_minimum_cpc_usd'
+  | 'telegram_bot_platform_charge_usd'
+  | 'telegram_channel_geography_surcharge_usd'
+  | 'telegram_channel_min_participants'
+  | 'telegram_channel_max_participants'
+  | 'exchange_rate_fcx_usd'
+>;
+
 export function normalizePublicTelegramChannel(value: string) {
   const candidate = value.trim();
   let username = candidate.startsWith('@') ? candidate.slice(1) : '';
@@ -104,6 +116,53 @@ export function quoteTelegramChannelCampaign(
     unallocatedBudgetUsd: Math.max(0, budgetUsd - (maxParticipants * cpcUnits) / 100_000_000),
     rewardFcx,
     withinParticipantLimits: maxParticipants >= settings.telegram_channel_min_participants
+      && maxParticipants <= settings.telegram_channel_max_participants,
+  };
+}
+
+export function quoteTelegramAdvertiserCampaign(
+  settings: AdvertiserPricingSettings,
+  budgetUsd: number,
+  targeted: boolean,
+  campaignType: 'chat' | 'bot',
+  advertiserCpcUsd: number,
+) {
+  const usdUnit = 100_000_000;
+  const minimumCpcUsd = campaignType === 'bot'
+    ? settings.telegram_bot_minimum_cpc_usd
+    : settings.telegram_chat_minimum_cpc_usd;
+  const platformChargeUsd = campaignType === 'bot'
+    ? settings.telegram_bot_platform_charge_usd
+    : settings.telegram_chat_platform_charge_usd;
+  const participantRewardUsd = advertiserCpcUsd - platformChargeUsd;
+  const geographySurchargeUsd = targeted
+    ? settings.telegram_channel_geography_surcharge_usd
+    : 0;
+  const targetedCostUsd = advertiserCpcUsd + geographySurchargeUsd;
+  const targetedCostUnits = Math.round(targetedCostUsd * usdUnit);
+  const budgetUnits = Math.round(budgetUsd * usdUnit);
+  const maxParticipants = budgetUnits > 0 && targetedCostUnits > 0
+    ? Math.min(settings.telegram_channel_max_participants, Math.floor(budgetUnits / targetedCostUnits))
+    : 0;
+  const rewardFcx = settings.exchange_rate_fcx_usd > 0
+    ? Math.round((participantRewardUsd / settings.exchange_rate_fcx_usd) * 10_000) / 10_000
+    : 0;
+  return {
+    minimumCpcUsd,
+    advertiserCpcUsd,
+    participantRewardUsd,
+    platformChargeUsd,
+    geographySurchargeUsd,
+    targetedCostUsd,
+    maxParticipants,
+    totalParticipantCostUsd: (maxParticipants * targetedCostUnits) / usdUnit,
+    rewardFcx,
+    withinParticipantLimits: advertiserCpcUsd >= Math.max(0.005, minimumCpcUsd)
+      && advertiserCpcUsd <= 1_000_000
+      && Math.abs(advertiserCpcUsd * 100_000 - Math.round(advertiserCpcUsd * 100_000)) < 1e-7
+      && platformChargeUsd < advertiserCpcUsd
+      && participantRewardUsd > 0
+      && maxParticipants >= settings.telegram_channel_min_participants
       && maxParticipants <= settings.telegram_channel_max_participants,
   };
 }

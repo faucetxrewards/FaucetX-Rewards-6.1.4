@@ -1,6 +1,7 @@
 {
   "version": 2,
   "buildCommand": "pnpm --dir artifacts/api-server build:vercel && pnpm --dir artifacts/faucetx build",
+  "installCommand": "NPM_CONFIG_OPTIONAL=true pnpm install --force --config.include=optional",
   "outputDirectory": "artifacts/faucetx/dist/public",
   "framework": "vite",
   "functions": {

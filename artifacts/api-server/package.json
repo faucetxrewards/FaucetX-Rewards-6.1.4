@@ -11,7 +11,7 @@
     "test:monetag": "node --experimental-strip-types --test tests/monetag.test.ts tests/monetag-route.test.ts",
     "test:telegram-reaction": "node --experimental-strip-types --test tests/telegram-reaction.test.ts",
     "test:telegram-advertiser-menu": "node --experimental-strip-types --test tests/telegram-advertiser-menu.test.ts",
-    "test:telegram-advertiser": "node --experimental-strip-types --test tests/telegram-advertiser-menu.test.ts tests/telegram-advertiser-wizard.test.ts",
+    "test:telegram-advertiser": "node --experimental-strip-types --test tests/telegram-advertiser-menu.test.ts tests/telegram-advertiser-wizard.test.ts tests/telegram-campaign-notification-worker.test.ts tests/cron-authorization.test.ts",
     "test:telegram-task-flow": "node --experimental-strip-types --test tests/telegram-task-format.test.ts",
     "test:offerwallme": "node --experimental-strip-types --test tests/offerwallme.test.ts tests/offerwallme-api.test.ts",
     "pretypecheck": "pnpm --dir ../../lib/api-zod exec tsc -p tsconfig.json",

@@ -13,8 +13,8 @@ import {
   campaignStatusLabel,
   escapeTelegramHtml as escapeHtml,
   formatCampaignDate,
+  telegramAdvertiserCampaignDashboard,
   telegramAdvertiserAdminVerificationMessage,
-  telegramAdvertiserCampaignList,
   telegramAdvertiserDraftLabel,
   telegramAdvertiserReviewKeyboard,
   telegramAdvertiserSummary,
@@ -29,6 +29,7 @@ import {
   skippedTelegramAdvertiserDraft,
   telegramAdvertiserSkipCode,
 } from "./telegram-advertiser-validation.js";
+import { handleTelegramAdvertiserCampaignCallback as handleCampaignCallback } from "./telegram-advertiser-callback.js";
 import {
   telegramAdvertiserMenu,
   telegramMyAdsComingSoon,
@@ -67,6 +68,8 @@ const prompts: Record<string, string> = {
   action_description: "<b>📋 Bot interaction instructions</b>\n\n<i>Describe the specific action participants must complete in your bot.</i>\n\nEnter 3–500 characters.",
   integration_id: "<b>🔐 Verify your bot integration</b>\n\n<i>Only an active, tested integration that you own and that matches the submitted bot link can be used.</i>\n\nSend <code>LIST</code> to see matching integrations, or choose <b>🛠 Create Setup Challenge</b> to connect your bot securely. Never send a bot token or secret in Telegram.",
   budget_usd: "<b>💰 Campaign budget</b>\n\n<i>Choose the total budget for this campaign.</i>\n\nEnter an amount in USD. FaucetX checks configured budget limits and available advertiser funds before submission.",
+  cpc_usd: "<b>🧾 Cost per completion</b>\n\n<i>Choose the amount you will pay for each verified completion.</i>\n\nEnter a CPC in USD. The administrator-configured minimum applies.",
+  daily_budget_usd: "<b>📆 Daily spending limit</b>\n\n<i>Choose an optional cap on campaign spending per UTC day.</i>\n\nEnter a daily USD limit, or tap <b>⏭️ No Daily Limit</b>.",
   countries: "<b>🌍 Geography targeting</b>\n\n<i>Choose the countries where you want your campaign to appear.</i>\n\nEnter 2-letter country codes separated by commas.\nExamples: <code>US,GB</code> or <code>NG,GH,KE</code>.\n\nTap <b>⏭️ Skip</b> for worldwide targeting.",
   devices: "<b>📱 Device targeting</b>\n\n<i>Choose which supported devices can see your campaign.</i>\n\nEnter <code>mobile</code>, <code>desktop</code> and/or <code>tablet</code>, separated by commas.\nExample: <code>mobile,desktop</code>.\n\nTap <b>⏭️ Skip</b> to allow all supported devices.",
   expires_at: "<b>📅 Campaign end date</b>\n\n<i>Choose when your campaign should stop accepting participants.</i>\n\nEnter a date in <code>YYYY-MM-DD</code> format, or tap <b>⏭️ Skip</b> for no scheduled end date.",
@@ -113,6 +116,16 @@ function stepMarkup(wizard: Wizard) {
       replyMarkup: telegramAdvertiserReviewKeyboard(wizard.id, wizard.version),
     };
   }
+  if (wizard.step === "daily_budget_usd") {
+    return {
+      replyMarkup: {
+        inline_keyboard: [[
+          { text: "💰 Set Daily Budget", callback_data: `adw:${wizard.id}:${wizard.version}:setdaily` },
+          { text: "⏭️ No Daily Limit", callback_data: `adw:${wizard.id}:${wizard.version}:l` },
+        ]],
+      },
+    };
+  }
   if (wizard.step === "verify_admin") {
     return {
       replyMarkup: {
@@ -145,8 +158,38 @@ async function sendWizardStep(
   prefix = "",
   requestId?: string,
 ): Promise<void> {
+  let reviewDraft = wizard.draft;
+  if (wizard.step === "review") {
+    const minimumKey = wizard.campaign_type === "bot"
+      ? "telegram_bot_minimum_cpc_usd"
+      : "telegram_chat_minimum_cpc_usd";
+    const platformChargeKey = wizard.campaign_type === "bot"
+      ? "telegram_bot_platform_charge_usd"
+      : "telegram_chat_platform_charge_usd";
+    const { data: settings, error } = await linked.admin.from("platform_settings")
+      .select(`${minimumKey},${platformChargeKey},telegram_channel_geography_surcharge_usd`)
+      .eq("id", 1).maybeSingle();
+    if (error || !settings) throw new Error("Unable to load final campaign pricing.");
+    const advertiserCpc = Number(wizard.draft.cpc_usd);
+    const platformCharge = Number(settings[platformChargeKey as keyof typeof settings]);
+    const geographySurcharge = Array.isArray(wizard.draft.countries) &&
+      wizard.draft.countries.length > 0
+      ? Number(settings.telegram_channel_geography_surcharge_usd)
+      : 0;
+    reviewDraft = {
+      ...wizard.draft,
+      pricing_breakdown: {
+        minimum_cpc_usd: Math.max(0.005, Number(settings[minimumKey as keyof typeof settings])),
+        advertiser_cpc_usd: advertiserCpc,
+        platform_charge_usd: platformCharge,
+        participant_reward_usd: advertiserCpc - platformCharge,
+        geography_surcharge_usd: geographySurcharge,
+        targeted_cost_usd: advertiserCpc + geographySurcharge,
+      },
+    };
+  }
   const text = wizard.step === "review"
-    ? telegramAdvertiserSummary(wizard, wizard.draft)
+    ? telegramAdvertiserSummary(wizard, reviewDraft)
     : wizard.step === "verify_admin"
       ? await adminVerificationPrompt(linked, wizard, requestId)
       : await promptForStep(linked, wizard);
@@ -176,7 +219,27 @@ async function promptForStep(
       .select("telegram_channel_min_budget_usd,telegram_channel_max_budget_usd")
       .eq("id", 1).maybeSingle();
     if (error || !data) throw new Error("Unable to load current Telegram campaign limits.");
-    return `<b>💰 Campaign budget</b>\n\n<i>Choose the total budget for this campaign.</i>\n\nEnter an amount from <code>$${escapeHtml(data.telegram_channel_min_budget_usd)}</code> to <code>$${escapeHtml(data.telegram_channel_max_budget_usd)}</code> USD. FaucetX checks available advertiser funds and participant limits at submission.`;
+    const { data: advertiser, error: advertiserError } = await linked.admin.from("advertisers")
+      .select("wallet_balance").eq("id", linked.advertiserId).maybeSingle();
+    if (advertiserError || !advertiser) throw new Error("Unable to load your Advertising Balance.");
+    return `<b>💰 Campaign budget</b>\n\n<i>Choose the total budget for this campaign.</i>\n\n<b>Available Advertising Balance:</b> $${escapeHtml(advertiser.wallet_balance)} USD\nEnter an amount from <code>$${escapeHtml(data.telegram_channel_min_budget_usd)}</code> to <code>$${escapeHtml(data.telegram_channel_max_budget_usd)}</code> USD. Funds are reserved from your Advertising Balance after campaign approval.`;
+  }
+  if (wizard.step === "cpc_usd") {
+    const minimumKey = wizard.campaign_type === "bot"
+      ? "telegram_bot_minimum_cpc_usd"
+      : "telegram_chat_minimum_cpc_usd";
+    const platformChargeKey = wizard.campaign_type === "bot"
+      ? "telegram_bot_platform_charge_usd"
+      : "telegram_chat_platform_charge_usd";
+    const { data, error } = await linked.admin.from("platform_settings")
+      .select(`${minimumKey},${platformChargeKey}`).eq("id", 1).maybeSingle();
+    if (error || !data) throw new Error("Unable to load current campaign pricing.");
+    const minimum = Math.max(0.005, Number(data[minimumKey as keyof typeof data]));
+    const charge = Number(data[platformChargeKey as keyof typeof data]);
+    return `<b>🧾 Cost per completion</b>\n\n<i>Choose the advertiser CPC you will pay for each verified completion.</i>\n\n<b>Minimum CPC:</b> $${minimum.toFixed(5)}\n<b>Platform charge:</b> $${charge.toFixed(5)} per verified completion\n<b>Participant reward:</b> Advertiser CPC − platform charge\n<b>Targeted campaign cost:</b> Advertiser CPC + geography surcharge\n\nEnter a CPC with up to five decimal places. The server validates current pricing when you submit.`;
+  }
+  if (wizard.step === "daily_budget_usd") {
+    return `${prompts.daily_budget_usd}\n\nDaily limits reset at 00:00 UTC. Your total campaign budget never resets.`;
   }
   if (wizard.step === "integration_id") {
     return `<b>⏳ Status: Awaiting advertiser integration</b>\n\n${prompts.integration_id}`;
@@ -361,25 +424,63 @@ async function showCampaignCategory(
   const campaignTypes = category === "chat" ? ["channel", "group"] : ["bot"];
   const title = category === "chat" ? "📣 My Chat Ads" : "🤖 My Bot Ads";
   const { data: campaigns, error } = await linked.admin.from("telegram_channel_campaigns")
-    .select("task_id,campaign_type,budget_usd,retention_hours,retention_required,channel_url,bot_objective")
+    .select("task_id,campaign_type,budget_usd,reserved_budget_usd,spent_usd,released_usd,daily_budget_usd,pause_reason,deleted_at,live_pricing,pricing_snapshot,retention_hours,retention_required,channel_url,bot_objective")
     .eq("advertiser_id", linked.advertiserId)
     .in("campaign_type", campaignTypes)
     .order("created_at", { ascending: false })
     .limit(20);
   if (error) throw new Error("Unable to load your campaigns.");
   const ids = (campaigns ?? []).map((item) => item.task_id);
-  const { data: tasks, error: taskError } = ids.length
-    ? await linked.admin.from("sponsored_tasks")
-      .select("id,title,status,created_at")
-      .eq("advertiser_id", linked.advertiserId)
-      .in("id", ids)
-    : { data: [], error: null };
+  const { data: tasks, error: taskError } = await linked.admin.from("sponsored_tasks")
+    .select("id,title,status,created_at,expires_at,completed_count,max_participants")
+    .eq("advertiser_id", linked.advertiserId)
+    .in("id", ids);
   if (taskError) throw new Error("Unable to load your campaign statuses.");
-  await sendTelegramMessage(
-    chatId,
-    telegramAdvertiserCampaignList(campaigns ?? [], tasks ?? [], title),
-    { replyMarkup: telegramMyAdsMenu().replyMarkup },
-  );
+  if (!campaigns?.length) {
+    await sendTelegramMessage(
+      chatId,
+      `<b>${escapeHtml(title)}</b>\n\n<i>Your campaigns in this category will appear here after you submit them.</i>\n\nYou have no campaigns in this category yet.`,
+      { replyMarkup: telegramMyAdsMenu().replyMarkup },
+    );
+  } else {
+    const utcDayStart = new Date();
+    utcDayStart.setUTCHours(0, 0, 0, 0);
+    for (const campaign of campaigns) {
+      const task = (tasks ?? []).find((item) => item.id === campaign.task_id);
+      if (!task) throw new Error("A campaign task record is unavailable.");
+      const [{ data: ledger, error: ledgerError }, { count: todayCount, error: completionError }] =
+        await Promise.all([
+          linked.admin.from("telegram_channel_campaign_ledger")
+            .select("entry_type,amount_usd")
+            .eq("task_id", campaign.task_id)
+            .gte("created_at", utcDayStart.toISOString())
+            .in("entry_type", ["user_reward", "base_commission", "geography_surcharge"]),
+          linked.admin.from("task_completions")
+            .select("id", { count: "exact", head: true })
+            .eq("task_id", campaign.task_id)
+            .gte("created_at", utcDayStart.toISOString()),
+        ]);
+      if (ledgerError || completionError) {
+        throw new Error("Unable to load campaign spending and completion statistics.");
+      }
+      const todaySpent = (ledger ?? []).reduce(
+        (sum, entry) => sum + Number(entry.amount_usd),
+        0,
+      );
+      const dashboard = telegramAdvertiserCampaignDashboard(
+        campaign,
+        task,
+        {
+          today_spent_usd: todaySpent,
+          today_completions: todayCount ?? 0,
+          total_completions: Number(task.completed_count ?? 0),
+        },
+      );
+      await sendTelegramMessage(chatId, dashboard.text, {
+        replyMarkup: dashboard.replyMarkup,
+      });
+    }
+  }
 
   const { data: drafts, error: draftError } = await linked.admin.from("telegram_advertiser_wizards")
     .select("id,step,draft,version,campaign_type,status")
@@ -407,6 +508,146 @@ async function showCampaignCategory(
       },
     );
   }
+}
+
+async function manageAdvertiserCampaign(
+  linked: NonNullable<Awaited<ReturnType<typeof identity>>>,
+  telegramId: number,
+  taskId: string,
+  action: string,
+  requestKey: string,
+  amountUsd: number | null = null,
+  changes: JsonRecord = {},
+): Promise<JsonRecord> {
+  const { data, error } = await linked.admin.rpc("manage_telegram_advertiser_campaign", {
+    p_profile_id: linked.profileId,
+    p_telegram_user_id: telegramId,
+    p_task_id: taskId,
+    p_action: action,
+    p_request_key: requestKey,
+    p_amount_usd: amountUsd,
+    p_changes: changes,
+  });
+  if (error || !isRecord(data)) {
+    throw new Error(error?.message ?? "Unable to update this campaign.");
+  }
+  return data;
+}
+
+async function refreshAdvertiserCampaigns(
+  chatId: number,
+  telegramId: number,
+  taskId: string,
+  linked: NonNullable<Awaited<ReturnType<typeof identity>>>,
+): Promise<void> {
+  const { data, error } = await linked.admin.from("telegram_channel_campaigns")
+    .select("campaign_type")
+    .eq("task_id", taskId)
+    .eq("advertiser_id", linked.advertiserId)
+    .maybeSingle();
+  if (error || !data) throw new Error("Unable to refresh your campaign dashboard.");
+  await showCampaignCategory(chatId, telegramId, data.campaign_type === "bot" ? "bot" : "chat");
+}
+
+export function handleTelegramAdvertiserCampaignCallback(
+  callback: {
+    id: string;
+    from: { id: number };
+    data?: string;
+    message?: { chat: { id: number; type: string } };
+  },
+): Promise<boolean> {
+  return handleCampaignCallback(callback, {
+    identity,
+    manage: manageAdvertiserCampaign,
+    sendMessage: sendTelegramMessage,
+    refresh: refreshAdvertiserCampaigns,
+    cancelAction: async (linked, telegramId, requestId) => {
+      const { data, error } = await linked.admin.rpc("cancel_telegram_advertiser_campaign_action", {
+        p_profile_id: linked.profileId,
+        p_telegram_user_id: telegramId,
+        p_request_id: requestId,
+      });
+      if (error || !isRecord(data)) throw new Error("Unable to cancel the campaign action.");
+    },
+  });
+}
+
+export async function handleTelegramAdvertiserCampaignText(
+  chatId: number,
+  telegramId: number,
+  rawText: string,
+): Promise<boolean> {
+  const linked = await identity(telegramId);
+  if (!linked) return false;
+  const { data: pending, error } = await linked.admin.rpc(
+    "get_telegram_advertiser_campaign_pending_action",
+    { p_profile_id: linked.profileId, p_telegram_user_id: telegramId },
+  );
+  if (error || !isRecord(pending)) {
+    throw new Error("Unable to check for a pending campaign action.");
+  }
+  if (pending.found !== true || typeof pending.request_id !== "string" ||
+      typeof pending.task_id !== "string" || typeof pending.action_type !== "string") {
+    return false;
+  }
+  const input = rawText.trim();
+  if (input.toLowerCase() === "/cancel") {
+    const { error: cancelError } = await linked.admin.rpc("cancel_telegram_advertiser_campaign_action", {
+      p_profile_id: linked.profileId,
+      p_telegram_user_id: telegramId,
+      p_request_id: pending.request_id,
+    });
+    if (cancelError) throw new Error("Unable to cancel the campaign action.");
+    await sendTelegramMessage(chatId, "<b>↩️ Action cancelled</b>\n\n<i>No campaign funds or settings were changed.</i>");
+    return true;
+  }
+
+  let amountUsd: number | null = null;
+  let changes: JsonRecord = {};
+  if (pending.action_type === "funding") {
+    if (!/^\d+(?:\.\d{1,8})?$/.test(input)) {
+      await sendTelegramMessage(chatId, "<b>⚠️ Invalid funding amount</b>\n\n<i>Enter a positive USD amount with up to eight decimal places, or /cancel.</i>");
+      return true;
+    }
+    amountUsd = Number(input);
+    if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
+      await sendTelegramMessage(chatId, "<b>⚠️ Invalid funding amount</b>\n\n<i>Enter a positive USD amount, or /cancel.</i>");
+      return true;
+    }
+  } else if (pending.action_type === "edit") {
+    if (pending.field === "end_date" && /^\d{4}-\d{2}-\d{2}$/.test(input)) {
+      const endDate = new Date(`${input}T23:59:59.000Z`);
+      if (!Number.isFinite(endDate.getTime()) || endDate.toISOString().slice(0, 10) !== input) {
+        await sendTelegramMessage(chatId, "<b>⚠️ Invalid end date</b>\n\n<i>Enter a valid future date as YYYY-MM-DD, “none” for no end date, or /cancel.</i>");
+        return true;
+      }
+      changes = { value: endDate.toISOString() };
+    } else {
+      changes = { value: input };
+    }
+  } else {
+    return false;
+  }
+  const result = await manageAdvertiserCampaign(
+    linked,
+    telegramId,
+    pending.task_id,
+    "complete_input",
+    pending.request_id,
+    amountUsd,
+    changes,
+  );
+  if (result.success !== true) {
+    await sendTelegramMessage(chatId, `<b>⚠️ Campaign action was not completed</b>\n\n<i>${escapeHtml(result.reason ?? "Check the amount and campaign state, then retry.")}</i>`);
+    return true;
+  }
+  const text = pending.action_type === "funding"
+    ? `<b>✅ Campaign funded</b>\n\n<b>Transferred:</b> $${escapeHtml(result.amount_usd)} USD`
+    : `<b>✅ Campaign updated</b>\n\n<i>${escapeHtml(pending.field)} changed successfully.</i>`;
+  await sendTelegramMessage(chatId, text);
+  await refreshAdvertiserCampaigns(chatId, telegramId, pending.task_id, linked);
+  return true;
 }
 
 export async function handleTelegramAdvertiserWizard(
@@ -735,6 +976,15 @@ export async function handleTelegramAdvertiserWizardCallback(
       `<b>⏭️ Optional field skipped</b>\n\n<i>${skippedText[wizard.step] ?? "The optional field was skipped."}</i>\n\n`,
       requestId,
     );
+    return true;
+  }
+
+  if (parsed.action === "set_daily_budget") {
+    if (wizard.step !== "daily_budget_usd") {
+      await sendTelegramMessage(chat.id, "<b>⚠️ Daily budget setup is unavailable</b>\n\n<i>Return to the latest campaign setup prompt and retry.</i>");
+      return true;
+    }
+    await sendWizardStep(chat.id, linked, wizard, "", requestId);
     return true;
   }
 

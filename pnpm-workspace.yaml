@@ -69,6 +69,7 @@ catalog:
 autoInstallPeers: false
 
 overrides:
+  "vite>rollup": "npm:@rollup/wasm-node@4.62.2"
   # replit uses linux-x64 only, we can exclude all other platforms
   "esbuild>@esbuild/darwin-arm64": "-"
   "esbuild>@esbuild/darwin-x64": "-"

@@ -717,17 +717,14 @@ function EconomyTab() {
         {field('exchange_rate_fcx_usd', 'FCX → USD Rate', { step: 0.0001 })}
       </Section>
 
-      <Section id="telegram-channel-pricing" title="Telegram Channel Campaigns" icon={Send}>
+      <Section id="telegram-chat-pricing" title="Telegram Chat Campaigns" icon={Send}>
         <p className="text-xs leading-5 text-muted">
-          CPC is charged only for verified subscribers. User reward plus base commission equals the worldwide CPC; targeted geography adds one surcharge per completion. User rewards convert to FCX using the existing exchange rate.
+          Channel and Group campaigns share this pricing. Advertisers choose their CPC at or above the minimum. The platform charge is deducted from the CPC; targeted campaigns also pay the geography surcharge.
         </p>
-        {field('telegram_channel_global_cpc_usd', 'Worldwide CPC (USD)', { step: 0.00001, min: 0.00001 })}
-        {field('telegram_channel_user_reward_usd', 'User Reward / Subscriber (USD)', { step: 0.00001, min: 0.00001 })}
-        {field('telegram_channel_base_commission_usd', 'Base FaucetX Commission (USD)', { step: 0.00001, min: 0 })}
+        {field('telegram_chat_minimum_cpc_usd', 'Minimum advertiser CPC (USD)', { step: 0.00001, min: 0.005 })}
+        {field('telegram_chat_platform_charge_usd', 'Platform charge / verified completion (USD)', { step: 0.00001, min: 0 })}
         {field('telegram_channel_geography_surcharge_usd', 'Geography Surcharge / Subscriber (USD)', { step: 0.00001, min: 0 })}
-        <p className="text-xs text-muted">
-          Worldwide CPC must equal reward + base commission. Targeted CPC is that amount plus the geography surcharge.
-        </p>
+        <p className="text-xs text-muted">Participant reward = advertiser CPC − platform charge. Targeted campaign cost = advertiser CPC + geography surcharge.</p>
         {field('telegram_channel_default_retention_hours', 'Default Member Retention (hours)', { step: 1, min: 1 })}
         {field('telegram_channel_min_budget_usd', 'Minimum Campaign Budget (USD)', { step: 0.00001, min: 0.00001 })}
         {field('telegram_channel_max_budget_usd', 'Maximum Campaign Budget (USD)', { step: 0.01, min: 0.01 })}
@@ -735,6 +732,14 @@ function EconomyTab() {
         {field('telegram_channel_max_participants', 'Maximum Participants', { step: 1, min: 1 })}
         {field('telegram_channel_min_retention_hours', 'Minimum Selected Retention (hours)', { step: 1, min: 1 })}
         {field('telegram_channel_max_retention_hours', 'Maximum Selected Retention (hours)', { step: 1, min: 1 })}
+      </Section>
+
+      <Section id="telegram-bot-pricing" title="Telegram Bot Campaigns" icon={Send}>
+        <p className="text-xs leading-5 text-muted">
+          Bot campaign pricing is independent from Channel and Group pricing. The platform charge must be less than the minimum CPC so each verified participant receives a positive reward.
+        </p>
+        {field('telegram_bot_minimum_cpc_usd', 'Minimum advertiser CPC (USD)', { step: 0.00001, min: 0.005 })}
+        {field('telegram_bot_platform_charge_usd', 'Platform charge / verified completion (USD)', { step: 0.00001, min: 0 })}
       </Section>
 
       <Section id="cpx" title="CPX Research Surveys" icon={BarChart3}>

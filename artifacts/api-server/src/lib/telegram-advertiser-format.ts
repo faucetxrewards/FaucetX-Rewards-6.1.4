@@ -64,6 +64,11 @@ export function telegramAdvertiserSummary(
   const expiry = draft.expires_at
     ? escapeHtml(formatCampaignDate(draft.expires_at))
     : "No scheduled end date";
+  const pricing = draft.pricing_breakdown &&
+      typeof draft.pricing_breakdown === "object" &&
+      !Array.isArray(draft.pricing_breakdown)
+    ? draft.pricing_breakdown as Record<string, unknown>
+    : null;
   const common = [
     `<b>Campaign type:</b> ${escapeHtml(type)}`,
     `<b>Campaign title:</b> ${escapeHtml(draft.title ?? "Not specified")}`,
@@ -89,6 +94,17 @@ export function telegramAdvertiserSummary(
     `<b>Geography:</b> ${countries}`,
     `<b>Devices:</b> ${devices}`,
     `<b>Budget:</b> $${escapeHtml(draft.budget_usd ?? "Not specified")} USD`,
+    `<b>Daily limit:</b> ${draft.daily_budget_usd == null ? "No daily limit" : `$${escapeHtml(draft.daily_budget_usd)} USD (UTC)`}`,
+    `<b>Advertiser CPC:</b> $${escapeHtml(draft.cpc_usd ?? "Not specified")} per verified completion`,
+    ...(pricing
+      ? [
+          `<b>Participant reward:</b> $${escapeHtml(pricing.participant_reward_usd)} per completion`,
+          `<b>Platform charge:</b> $${escapeHtml(pricing.platform_charge_usd)} per completion`,
+          `<b>Geography surcharge:</b> $${escapeHtml(pricing.geography_surcharge_usd)} per completion`,
+          `<b>Targeted campaign cost:</b> $${escapeHtml(pricing.targeted_cost_usd)} per completion`,
+          `<b>Minimum CPC:</b> $${escapeHtml(pricing.minimum_cpc_usd)}`,
+        ]
+      : []),
     `<b>Expiry:</b> ${expiry}`,
   ];
   return (
@@ -129,10 +145,44 @@ export function telegramAdvertiserDraftLabel(campaignType: string, title: unknow
   return `<b>${escapeTelegramHtml(title || `${type} draft`)}</b>\n<b>Type:</b> ${type} · <b>Status:</b> Draft`;
 }
 
+export function telegramAdvertiserCampaignList(
+  campaigns: TelegramAdvertiserCampaignView[],
+  tasks: TelegramAdvertiserTaskView[],
+): string {
+  if (campaigns.length === 0) {
+    return "<b>📁 My Ads</b>\n\n<i>Your campaigns will appear here after you submit them.</i>\n\nYou have no campaigns in this category yet.";
+  }
+  return campaigns.map((campaign) => {
+    const task = tasks.find((item) => item.id === campaign.task_id);
+    if (!task) return "";
+    const type = campaign.campaign_type
+      ? campaign.campaign_type[0]!.toUpperCase() + campaign.campaign_type.slice(1)
+      : "Telegram";
+    return [
+      `<b>${escapeTelegramHtml(task.title)}</b>`,
+      `<b>Type:</b> ${escapeTelegramHtml(type)}`,
+      `<b>Status:</b> ${escapeTelegramHtml(campaignStatusLabel(task.status))}`,
+      `<b>Budget:</b> $${escapeTelegramHtml(campaign.budget_usd)} USD`,
+      ...(campaign.campaign_type === "bot"
+        ? []
+        : [`<b>Retention:</b> ${campaign.retention_required === false ? "None" : `${escapeTelegramHtml(campaign.retention_hours)} hours`}`]),
+      `<b>Destination:</b> <code>${escapeTelegramHtml(campaign.channel_url)}</code>`,
+    ].join("\n");
+  }).filter(Boolean).join("\n\n");
+}
+
 export type TelegramAdvertiserCampaignView = {
   task_id: string;
   campaign_type: "channel" | "group" | "bot" | null;
   budget_usd: unknown;
+  reserved_budget_usd?: unknown;
+  spent_usd?: unknown;
+  released_usd?: unknown;
+  daily_budget_usd?: unknown;
+  pause_reason?: unknown;
+  deleted_at?: unknown;
+  live_pricing?: Record<string, unknown> | null;
+  pricing_snapshot?: Record<string, unknown> | null;
   retention_hours: unknown;
   retention_required?: boolean;
   channel_url: unknown;
@@ -144,37 +194,86 @@ export type TelegramAdvertiserTaskView = {
   title: string;
   status: string;
   created_at: string;
+  expires_at?: string | null;
+  completed_count?: number;
+  max_participants?: number;
 };
 
-export function telegramAdvertiserCampaignList(
-  campaigns: TelegramAdvertiserCampaignView[],
-  tasks: TelegramAdvertiserTaskView[],
-  title = "📁 My Ads",
-): string {
-  if (!campaigns.length) {
-    return `<b>${escapeTelegramHtml(title)}</b>\n\n<i>Your campaigns in this category will appear here after you submit them.</i>\n\nYou have no campaigns in this category yet.`;
-  }
-  const taskById = new Map(tasks.map((task) => [task.id, task]));
-  const lines = campaigns.map((campaign) => {
-    const task = taskById.get(campaign.task_id);
-    const details =
-      campaign.campaign_type === "bot"
-        ? `<b>Objective:</b> ${escapeTelegramHtml(campaign.bot_objective ?? "Not specified")}`
-        : campaign.retention_required === false
-          ? "<b>Retention:</b> No retention requirement"
-          : `<b>Retention:</b> ${escapeTelegramHtml(campaign.retention_hours ?? "Not specified")} hours`;
-    const campaignType = campaign.campaign_type
-      ? campaign.campaign_type[0]!.toUpperCase() +
-        campaign.campaign_type.slice(1)
-      : "Telegram";
-    return (
-      `<b>${escapeTelegramHtml(task?.title ?? "Telegram campaign")}</b>\n` +
-      `<b>Type:</b> ${escapeTelegramHtml(campaignType)}\n` +
-      `<b>Status:</b> ${escapeTelegramHtml(campaignStatusLabel(task?.status))}\n` +
-      `<b>Budget:</b> $${escapeTelegramHtml(campaign.budget_usd)} USD\n` +
-      `<b>Destination:</b> <code>${escapeTelegramHtml(String(campaign.channel_url ?? "Not specified").slice(0, 100))}</code>\n` +
-      `${details}\n<b>Submitted:</b> ${escapeTelegramHtml(formatCampaignDate(task?.created_at))}`
-    );
-  });
-  return `<b>${escapeTelegramHtml(title)}</b>\n\n<i>Your submitted campaigns:</i>\n\n${lines.join("\n\n")}`;
+export type TelegramAdvertiserCampaignStats = {
+  today_spent_usd: number;
+  today_completions: number;
+  total_completions: number;
+};
+
+export function telegramAdvertiserCampaignDashboard(
+  campaign: TelegramAdvertiserCampaignView,
+  task: TelegramAdvertiserTaskView,
+  stats: TelegramAdvertiserCampaignStats,
+): { text: string; replyMarkup: { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> } } {
+  const campaignType = campaign.campaign_type
+    ? campaign.campaign_type[0]!.toUpperCase() + campaign.campaign_type.slice(1)
+    : "Telegram";
+  const pricing = campaign.live_pricing ?? campaign.pricing_snapshot ?? {};
+  const advertiserCpc = Number(pricing.advertiser_cpc_usd ??
+    (Number(pricing.targeted_cpc_usd ?? 0) - Number(pricing.geography_surcharge_usd ?? 0)));
+  const platformCharge = Number(pricing.platform_charge_usd ?? pricing.base_commission_usd ?? 0);
+  const participantReward = Number(pricing.participant_reward_usd ??
+    (advertiserCpc - platformCharge));
+  const geographySurcharge = Number(pricing.geography_surcharge_usd ?? 0);
+  const reserved = Number(campaign.reserved_budget_usd ?? 0);
+  const availableBudget = reserved > 0
+    ? reserved
+    : task.status === "pending_approval"
+      ? Number(campaign.budget_usd ?? 0)
+      : 0;
+  const remaining = Math.max(
+    0,
+    availableBudget - Number(campaign.spent_usd ?? 0) -
+      Number(campaign.released_usd ?? 0),
+  );
+  const dailyLimit = campaign.daily_budget_usd == null
+    ? null
+    : Number(campaign.daily_budget_usd);
+  const dailyRemaining = dailyLimit === null
+    ? null
+    : Math.max(0, dailyLimit - stats.today_spent_usd);
+  const progress = Number(campaign.budget_usd) > 0
+    ? Math.min(100, Number(campaign.spent_usd ?? 0) / Number(campaign.budget_usd) * 100)
+    : 0;
+  const status = campaign.deleted_at
+    ? "Deleted"
+    : campaignStatusLabel(task.status);
+  const pauseReason = campaign.pause_reason === "daily_limit"
+    ? " — daily limit"
+    : campaign.pause_reason === "budget_exhausted"
+      ? " — insufficient budget"
+      : campaign.pause_reason === "manual"
+        ? " — manually paused"
+        : "";
+  const text =
+    `<b>${escapeTelegramHtml(task.title)}</b>\n` +
+    `<b>Type:</b> ${escapeTelegramHtml(campaignType)} · <b>Status:</b> ${escapeTelegramHtml(status + pauseReason)}\n` +
+    `<b>Total budget:</b> $${escapeTelegramHtml(campaign.budget_usd)} · <b>Remaining:</b> $${remaining.toFixed(5)}\n` +
+    `<b>Total spend:</b> $${Number(campaign.spent_usd ?? 0).toFixed(5)} · <b>Today's spend:</b> $${stats.today_spent_usd.toFixed(5)}\n` +
+    `<b>Today's verified completions:</b> ${stats.today_completions} · <b>Total:</b> ${stats.total_completions}\n` +
+    `<b>Advertiser CPC:</b> $${advertiserCpc.toFixed(5)} · <b>Participant reward:</b> $${participantReward.toFixed(5)}\n` +
+    `<b>Platform charge:</b> $${platformCharge.toFixed(5)} · <b>Geography surcharge:</b> $${geographySurcharge.toFixed(5)}\n` +
+    `<b>Daily limit:</b> ${dailyLimit === null ? "None" : `$${dailyLimit.toFixed(5)} · remaining $${dailyRemaining!.toFixed(5)}`}\n` +
+    `<b>Progress:</b> ${progress.toFixed(1)}% · <b>End date:</b> ${task.expires_at ? escapeTelegramHtml(formatCampaignDate(task.expires_at)) : "No scheduled end date"}`;
+  const taskId = encodeURIComponent(campaign.task_id);
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: "⏯ Pause / Resume", callback_data: `tcm:${taskId}:toggle` },
+          { text: "✏️ Edit", callback_data: `tcm:${taskId}:edit` },
+        ],
+        [
+          { text: "💰 Add Funds", callback_data: `tcm:${taskId}:fund` },
+          { text: "🗑 Delete", callback_data: `tcm:${taskId}:delete` },
+        ],
+      ],
+    },
+  };
 }

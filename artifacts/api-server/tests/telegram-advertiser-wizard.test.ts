@@ -11,11 +11,13 @@ import {
   skippedTelegramAdvertiserDraft,
 } from "../src/lib/telegram-advertiser-validation.ts";
 import {
+  telegramAdvertiserCampaignDashboard,
   telegramAdvertiserCampaignList,
   telegramAdvertiserAdminVerificationMessage,
   telegramAdvertiserReviewKeyboard,
   telegramAdvertiserSummary,
 } from "../src/lib/telegram-advertiser-format.ts";
+import { handleTelegramAdvertiserCampaignCallback } from "../src/lib/telegram-advertiser-callback.ts";
 import { parseTelegramBotLink } from "../../../supabase/functions/_shared/telegram-bot-campaign.ts";
 
 test("campaign wizard validates destination, budget, retention and targeting inputs", () => {
@@ -44,6 +46,21 @@ test("campaign wizard validates destination, budget, retention and targeting inp
     value: 12.5,
   });
   assert.match(String(parseTelegramAdvertiserResponse("budget_usd", "NaN")), /positive USD/);
+  assert.deepEqual(parseTelegramAdvertiserResponse("cpc_usd", "0.005"), {
+    key: "cpc_usd",
+    value: 0.005,
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("cpc_usd", "0.00499")), /at least \$0.00500/);
+  assert.match(String(parseTelegramAdvertiserResponse("cpc_usd", "0.005001")), /five decimal places/);
+  assert.deepEqual(parseTelegramAdvertiserResponse("daily_budget_usd", "No Daily Limit"), {
+    key: "daily_budget_usd",
+    value: null,
+  });
+  assert.deepEqual(parseTelegramAdvertiserResponse("daily_budget_usd", "2.50"), {
+    key: "daily_budget_usd",
+    value: 2.5,
+  });
+  assert.match(String(parseTelegramAdvertiserResponse("daily_budget_usd", "0")), /positive daily USD/);
   assert.match(String(parseTelegramAdvertiserResponse("expires_at", "2027-02-31")), /valid future date/);
   assert.match(String(parseTelegramAdvertiserResponse("countries", "none")), /2-letter country codes/);
   assert.match(String(parseTelegramAdvertiserResponse("devices", "none")), /mobile, desktop/);
@@ -98,6 +115,7 @@ test("optional wizard skips save explicit no-retention and unrestricted targetin
   assert.deepEqual(skippedTelegramAdvertiserDraft("countries", { countries: ["US"] }), { countries: [] });
   assert.deepEqual(skippedTelegramAdvertiserDraft("devices", { devices: ["mobile"] }), { devices: [] });
   assert.deepEqual(skippedTelegramAdvertiserDraft("expires_at", { expires_at: "2027-01-01" }), { expires_at: null });
+  assert.deepEqual(skippedTelegramAdvertiserDraft("daily_budget_usd", { daily_budget_usd: 2 }), { daily_budget_usd: null });
   assert.equal(skippedTelegramAdvertiserDraft("title", {}), null);
 });
 
@@ -238,6 +256,154 @@ test("My Ads shows a truthful empty state and escapes campaign details/status", 
   assert.match(list, /<b>Retention:<\/b> 12 hours/);
   assert.match(list, /start=a&amp;b/);
   assert.doesNotMatch(list, /<Promo|<b>Win/);
+});
+
+test("campaign dashboard shows live budget statistics and exactly four management buttons", () => {
+  const dashboard = telegramAdvertiserCampaignDashboard(
+    {
+      task_id: "01234567-89ab-cdef-0123-456789abcdef",
+      campaign_type: "group",
+      budget_usd: 20,
+      reserved_budget_usd: 20,
+      spent_usd: 5,
+      released_usd: 0,
+      daily_budget_usd: 4,
+      pause_reason: "daily_limit",
+      live_pricing: {
+        advertiser_cpc_usd: 0.006,
+        participant_reward_usd: 0.004,
+        platform_charge_usd: 0.002,
+        geography_surcharge_usd: 0.0015,
+      },
+      retention_hours: 24,
+      channel_url: "https://t.me/community",
+    },
+    {
+      id: "01234567-89ab-cdef-0123-456789abcdef",
+      title: "<Community>",
+      status: "paused",
+      created_at: "2026-12-01T10:00:00.000Z",
+      expires_at: null,
+      completed_count: 7,
+    },
+    { today_spent_usd: 4, today_completions: 3, total_completions: 7 },
+  );
+  assert.match(dashboard.text, /&lt;Community&gt;/);
+  assert.match(dashboard.text, /Remaining:<\/b> \$15\.00000/);
+  assert.match(dashboard.text, /Today's spend:<\/b> \$4\.00000/);
+  assert.match(dashboard.text, /Today's verified completions:<\/b> 3 · <b>Total:<\/b> 7/);
+  assert.match(dashboard.text, /daily limit/);
+  assert.equal(dashboard.replyMarkup.inline_keyboard.length, 2);
+  assert.deepEqual(
+    dashboard.replyMarkup.inline_keyboard.flat().map((button) => button.text),
+    ["⏯ Pause / Resume", "✏️ Edit", "💰 Add Funds", "🗑 Delete"],
+  );
+});
+
+test("campaign Telegram callbacks dispatch all four dashboard actions for the callback owner", async () => {
+  const taskId = "01234567-89ab-cdef-0123-456789abcdef";
+  const telegramId = 100722;
+  const linked = {
+    profileId: "owner-profile",
+    advertiserId: "owner-advertiser",
+  };
+  const actions: Array<{ telegramId: number; taskId: string; action: string }> = [];
+  const messages: Array<{ text: string; replyMarkup?: { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> } }> = [];
+  let refreshed = 0;
+  const dependencies = {
+    identity: async (userId: number) => userId === telegramId ? linked : null,
+    manage: async (_linked: typeof linked, userId: number, campaignId: string, action: string) => {
+      actions.push({ telegramId: userId, taskId: campaignId, action });
+      if (action === "toggle") return { success: true, status: "paused" };
+      if (action === "fund_prompt") {
+        return {
+          success: true,
+          status: "awaiting_amount",
+          request_id: "fund-request",
+          campaign_balance_usd: 0.1,
+          advertising_balance_usd: 5,
+        };
+      }
+      if (action === "edit_prompt") {
+        return { success: true, status: "awaiting_value", request_id: "edit-request" };
+      }
+      return { success: true, status: "deleted", refunded_usd: 0.5 };
+    },
+    sendMessage: async (_chatId: number | string, text: string, options?: { replyMarkup?: { inline_keyboard: Array<Array<{ text: string; callback_data?: string }>> } }) => {
+      messages.push({ text, replyMarkup: options?.replyMarkup });
+      return true;
+    },
+    refresh: async () => { refreshed += 1; },
+    cancelAction: async () => {},
+  };
+  const callback = (id: string, data: string) => ({
+    id,
+    from: { id: telegramId },
+    data,
+    message: { chat: { id: telegramId, type: "private" } },
+  });
+
+  assert.equal(await handleTelegramAdvertiserCampaignCallback(
+    callback("callback-toggle", `tcm:${taskId}:toggle`),
+    dependencies,
+  ), true);
+  assert.equal(await handleTelegramAdvertiserCampaignCallback(
+    callback("callback-fund", `tcm:${taskId}:fund`),
+    dependencies,
+  ), true);
+  assert.equal(await handleTelegramAdvertiserCampaignCallback(
+    callback("callback-edit", `tcm:${taskId}:edit:cpc`),
+    dependencies,
+  ), true);
+  assert.equal(await handleTelegramAdvertiserCampaignCallback(
+    callback("callback-delete", `tcm:${taskId}:delete`),
+    dependencies,
+  ), true);
+  assert.equal(await handleTelegramAdvertiserCampaignCallback(
+    callback("callback-delete-confirm", `tcm:${taskId}:delete_confirm`),
+    dependencies,
+  ), true);
+
+  assert.deepEqual(actions.map(({ action }) => action), [
+    "toggle", "fund_prompt", "edit_prompt", "delete_confirm",
+  ]);
+  assert.ok(actions.every((action) => action.telegramId === telegramId && action.taskId === taskId));
+  assert.equal(refreshed, 2);
+  assert.match(messages[1]!.text, /Available Advertising Balance/);
+  assert.deepEqual(messages[3]!.replyMarkup?.inline_keyboard[0]?.map((button) => button.text), [
+    "🗑 Confirm Delete",
+    "Cancel",
+  ]);
+  assert.match(messages[4]!.text, /Refunded to Advertising Balance/);
+});
+
+test("campaign callback refuses management when the Telegram identity has no active advertiser", async () => {
+  let managed = false;
+  const messages: string[] = [];
+  const handled = await handleTelegramAdvertiserCampaignCallback(
+    {
+      id: "callback-unlinked",
+      from: { id: 100723 },
+      data: "tcm:01234567-89ab-cdef-0123-456789abcdef:fund",
+      message: { chat: { id: 100723, type: "private" } },
+    },
+    {
+      identity: async () => null,
+      manage: async () => {
+        managed = true;
+        return {};
+      },
+      sendMessage: async (_chatId, text) => {
+        messages.push(text);
+        return true;
+      },
+      refresh: async () => {},
+      cancelAction: async () => {},
+    },
+  );
+  assert.equal(handled, true);
+  assert.equal(managed, false);
+  assert.match(messages[0]!, /Link your account/);
 });
 
 test("channel and group wizards collect separate destination requirements", () => {

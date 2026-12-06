@@ -7,6 +7,7 @@ import type { Advertiser, PlatformSettings } from '../lib/types';
 import {
   normalizePublicTelegramChannel,
   normalizeTelegramGroupTarget,
+  quoteTelegramAdvertiserCampaign,
   quoteTelegramChannelCampaign,
 } from '../lib/telegramChannelCampaign';
 
@@ -88,6 +89,8 @@ export function TelegramChannelCampaignEditor({
   const [instructions, setInstructions] = useState('');
   const [retention, setRetention] = useState(settings?.telegram_channel_default_retention_hours ?? 48);
   const [budget, setBudget] = useState('');
+  const [advertiserCpc, setAdvertiserCpc] = useState('0.00500');
+  const [dailyBudget, setDailyBudget] = useState('');
   const [countries, setCountries] = useState<string[]>([]);
   const [devices, setDevices] = useState<string[]>([]);
   const [endsAt, setEndsAt] = useState('');
@@ -96,10 +99,30 @@ export function TelegramChannelCampaignEditor({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const parsedBudget = Number(budget);
-  const quote = useMemo(() => settings
-    ? quoteTelegramChannelCampaign(settings, parsedBudget, countries.length > 0)
-    : null, [settings, parsedBudget, countries.length]);
   const isBotCampaign = campaignType === 'bot';
+  const parsedAdvertiserCpc = Number(advertiserCpc);
+  const parsedDailyBudget = dailyBudget.trim() ? Number(dailyBudget) : null;
+  const quote = useMemo(() => {
+    if (!settings) return null;
+    if (sponsoredMode) {
+      const sponsoredQuote = quoteTelegramChannelCampaign(settings, parsedBudget, countries.length > 0);
+      return {
+        ...sponsoredQuote,
+        minimumCpcUsd: settings.telegram_channel_global_cpc_usd,
+        advertiserCpcUsd: settings.telegram_channel_global_cpc_usd,
+        participantRewardUsd: sponsoredQuote.userRewardUsd,
+        platformChargeUsd: sponsoredQuote.baseCommissionUsd,
+        targetedCostUsd: sponsoredQuote.cpcUsd,
+      };
+    }
+    return quoteTelegramAdvertiserCampaign(
+      settings,
+      parsedBudget,
+      countries.length > 0,
+      isBotCampaign ? 'bot' : 'chat',
+      parsedAdvertiserCpc,
+    );
+  }, [settings, sponsoredMode, parsedBudget, countries.length, isBotCampaign, parsedAdvertiserCpc]);
   const normalizedBot = isBotCampaign ? normalizeBotUrl(botUrl) : null;
   const normalizedChannel = campaignType === 'group'
     ? normalizeTelegramGroupTarget(channel)
@@ -113,6 +136,11 @@ export function TelegramChannelCampaignEditor({
   const maxBudget = settings?.telegram_channel_max_budget_usd ?? 0;
   const minRetention = settings?.telegram_channel_min_retention_hours ?? 1;
   const maxRetention = settings?.telegram_channel_max_retention_hours ?? 720;
+  const minimumCpc = settings
+    ? Math.max(0.005, isBotCampaign
+      ? settings.telegram_bot_minimum_cpc_usd
+      : settings.telegram_chat_minimum_cpc_usd)
+    : 0.005;
   const availableBudget = sponsoredMode ? sponsorAvailableUsd : advertiser?.wallet_balance ?? 0;
   const formErrors = [
     title.trim().length < 3 || title.trim().length > 80 ? 'Campaign title must be 3–80 characters.' : null,
@@ -128,7 +156,17 @@ export function TelegramChannelCampaignEditor({
     retention < minRetention || retention > maxRetention ? `Retention must be ${minRetention}–${maxRetention} hours.` : null,
     !Number.isFinite(parsedBudget) || parsedBudget < minBudget || parsedBudget > maxBudget
       ? `Budget must be between ${formatUSD(minBudget)} and ${formatUSD(maxBudget)}.` : null,
+    !sponsoredMode && (!Number.isFinite(parsedAdvertiserCpc) ||
+      parsedAdvertiserCpc < minimumCpc ||
+      !/^\d+(?:\.\d{1,5})?$/.test(advertiserCpc.trim()))
+      ? `Advertiser CPC must be at least ${formatUSDPricing(minimumCpc)} with up to five decimal places.` : null,
     !quote?.withinParticipantLimits ? 'Budget does not meet the configured participant limits.' : null,
+    !sponsoredMode && parsedDailyBudget !== null &&
+      (!Number.isFinite(parsedDailyBudget) || parsedDailyBudget <= 0 ||
+        parsedDailyBudget > parsedBudget ||
+        parsedDailyBudget < (quote?.targetedCostUsd ?? Number.POSITIVE_INFINITY) ||
+        !/^\d+(?:\.\d{1,8})?$/.test(dailyBudget.trim()))
+      ? 'Daily budget must cover one completion and cannot exceed the total budget. Leave it blank for no daily limit.' : null,
     parsedBudget > availableBudget ? sponsoredMode
       ? 'Budget exceeds the available platform sponsor pool balance.'
       : 'Budget exceeds the available advertiser balance.' : null,
@@ -167,6 +205,10 @@ export function TelegramChannelCampaignEditor({
   useEffect(() => {
     if (isBotCampaign) void refreshIntegrations();
   }, [isBotCampaign]);
+
+  useEffect(() => {
+    if (Number(advertiserCpc) < minimumCpc) setAdvertiserCpc(minimumCpc.toFixed(5));
+  }, [minimumCpc, advertiserCpc]);
 
   async function createIntegrationChallenge() {
     setErrorMessage(null);
@@ -226,6 +268,10 @@ export function TelegramChannelCampaignEditor({
           instructions: instructions.trim(),
           retention_hours: retention,
           budget_usd: parsedBudget,
+          ...(sponsoredMode ? {} : {
+            cpc_usd: parsedAdvertiserCpc,
+            daily_budget_usd: parsedDailyBudget,
+          }),
           country_targeting: countries,
           device_targeting: devices,
           expires_at: endsAt ? new Date(endsAt).toISOString() : null,
@@ -267,7 +313,13 @@ export function TelegramChannelCampaignEditor({
     : isBotCampaign && step === 1
     ? integrationReady && normalizedBot?.username.toLowerCase() === selectedIntegration?.bot_username.toLowerCase()
     : step === budgetStep
-      ? Boolean(quote?.withinParticipantLimits) && parsedBudget >= minBudget && parsedBudget <= maxBudget && parsedBudget <= availableBudget
+      ? Boolean(quote?.withinParticipantLimits) && parsedBudget >= minBudget &&
+        parsedBudget <= maxBudget && parsedBudget <= availableBudget &&
+        (sponsoredMode || (parsedAdvertiserCpc >= minimumCpc &&
+          (parsedDailyBudget === null || (
+            Number.isFinite(parsedDailyBudget) && parsedDailyBudget <= parsedBudget &&
+            parsedDailyBudget >= (quote?.targetedCostUsd ?? Number.POSITIVE_INFINITY)
+          ))))
       : true;
 
   return (
@@ -429,15 +481,51 @@ export function TelegramChannelCampaignEditor({
                 Available {sponsoredMode ? 'platform sponsor pool' : 'advertiser balance'}: {formatUSD(availableBudget)} · range {formatUSD(minBudget)}–{formatUSD(maxBudget)}
               </span>
             </label>
+            {!sponsoredMode && (
+              <>
+                <label className="block space-y-1.5 text-xs font-semibold text-muted">
+                  Advertiser CPC per verified completion (USD)
+                  <input
+                    type="number"
+                    min={minimumCpc}
+                    step="0.00001"
+                    value={advertiserCpc}
+                    onChange={(event) => setAdvertiserCpc(event.target.value)}
+                    className={inputClass}
+                  />
+                  <span className="block text-[11px] font-normal text-muted">
+                    Minimum {formatUSDPricing(minimumCpc)} · platform charge {formatUSDPricing(quote?.platformChargeUsd ?? 0)} · participant reward equals CPC minus platform charge.
+                  </span>
+                </label>
+                <label className="block space-y-1.5 text-xs font-semibold text-muted">
+                  Daily spending limit (USD, optional)
+                  <input
+                    type="number"
+                    min={quote?.targetedCostUsd ?? 0}
+                    max={parsedBudget}
+                    step="0.00000001"
+                    value={dailyBudget}
+                    onChange={(event) => setDailyBudget(event.target.value)}
+                    className={inputClass}
+                    placeholder="No daily limit"
+                  />
+                  <span className="block text-[11px] font-normal text-muted">
+                    Leave blank for no daily limit. A limit must cover at least one completion and resets at 00:00 UTC.
+                  </span>
+                </label>
+              </>
+            )}
             {quote && (
               <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-4 text-sm">
-                <PricingLine label="User reward / completion" value={`${formatUSDPricing(quote.userRewardUsd)} · ${quote.rewardFcx.toLocaleString()} FCX`} />
-                <PricingLine label="Base FaucetX commission" value={formatUSDPricing(quote.baseCommissionUsd)} />
+                <PricingLine label="Participant reward / completion" value={`${formatUSDPricing(quote.participantRewardUsd)} · ${quote.rewardFcx.toLocaleString()} FCX`} />
+                <PricingLine label="Platform charge / completion" value={formatUSDPricing(quote.platformChargeUsd)} />
                 {quote.geographySurchargeUsd > 0 && <PricingLine label="Geography surcharge" value={formatUSDPricing(quote.geographySurchargeUsd)} />}
-                <PricingLine label="Advertiser CPC" value={formatUSDPricing(quote.cpcUsd)} strong />
+                <PricingLine label={sponsoredMode ? 'FaucetX sponsored CPC' : 'Advertiser CPC'} value={formatUSDPricing(quote.advertiserCpcUsd)} strong />
+                <PricingLine label="Targeted campaign cost" value={formatUSDPricing(quote.targetedCostUsd)} />
                 <PricingLine label="Maximum participants" value={quote.maxParticipants.toLocaleString()} />
                 <PricingLine label="Allocated at maximum delivery" value={formatUSD(quote.totalParticipantCostUsd)} />
                 <PricingLine label="Budget held for the campaign" value={formatUSD(parsedBudget)} />
+                {!sponsoredMode && <PricingLine label="Daily limit" value={parsedDailyBudget === null ? 'No daily limit' : `${formatUSD(parsedDailyBudget)} · resets 00:00 UTC`} />}
                 <p className="pt-1 text-[11px] leading-5 text-muted">
                   {sponsoredMode
                     ? 'The full budget is reserved from the platform sponsor pool on approval. User rewards, FaucetX commission, and unused-fund releases are recorded against that pool.'
@@ -452,7 +540,7 @@ export function TelegramChannelCampaignEditor({
           <section className="space-y-5 rounded-2xl border border-white/10 bg-card p-4">
             <div>
               <p className="text-sm font-bold text-white">Audience geography</p>
-              <p className="mt-1 text-xs text-muted">Worldwide uses the global CPC. Selecting any countries adds one geography surcharge per verified subscriber, not per country.</p>
+              <p className="mt-1 text-xs text-muted">{sponsoredMode ? 'Worldwide uses the configured sponsored CPC.' : 'Worldwide uses your selected CPC.'} Selecting any countries adds one geography surcharge per verified subscriber, not per country.</p>
             </div>
             <div className="flex flex-wrap gap-2">
               {COUNTRIES.map(([code, name]) => (
@@ -496,10 +584,12 @@ export function TelegramChannelCampaignEditor({
             <ReviewLine label="Audience" value={countries.length ? countries.join(', ') : 'Worldwide'} />
             <ReviewLine label="Devices" value={devices.length ? devices.join(', ') : 'All supported devices'} />
             {!isBotCampaign && <ReviewLine label="Retention period" value={`${retention} hours`} />}
-            <ReviewLine label="User reward per completion" value={`${formatUSDPricing(quote?.userRewardUsd ?? 0)} · ${quote?.rewardFcx.toLocaleString() ?? '0'} FCX`} />
-            <ReviewLine label="FaucetX base commission" value={formatUSDPricing(quote?.baseCommissionUsd ?? 0)} />
+            <ReviewLine label="Participant reward per completion" value={`${formatUSDPricing(quote?.participantRewardUsd ?? 0)} · ${quote?.rewardFcx.toLocaleString() ?? '0'} FCX`} />
+            <ReviewLine label="Platform charge per completion" value={formatUSDPricing(quote?.platformChargeUsd ?? 0)} />
             <ReviewLine label="Geography surcharge" value={formatUSDPricing(quote?.geographySurchargeUsd ?? 0)} />
-            <ReviewLine label={sponsoredMode ? 'FaucetX Sponsored CPC' : 'Advertiser CPC'} value={formatUSDPricing(quote?.cpcUsd ?? 0)} />
+            <ReviewLine label={sponsoredMode ? 'FaucetX Sponsored CPC' : 'Advertiser CPC'} value={formatUSDPricing(quote?.advertiserCpcUsd ?? 0)} />
+            <ReviewLine label="Targeted campaign cost" value={formatUSDPricing(quote?.targetedCostUsd ?? 0)} />
+            {!sponsoredMode && <ReviewLine label="Daily spending limit" value={parsedDailyBudget === null ? 'No daily limit' : `${formatUSD(parsedDailyBudget)} · resets at 00:00 UTC`} />}
             <ReviewLine label="Maximum participants" value={quote?.maxParticipants.toLocaleString() ?? '0'} />
             <ReviewLine label={sponsoredMode ? 'Platform pool reservation' : 'Total budget reserved'} value={formatUSD(parsedBudget)} />
             {endsAt && <ReviewLine label="Campaign ends" value={new Date(endsAt).toLocaleString()} />}
