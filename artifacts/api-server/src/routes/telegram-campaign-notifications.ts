@@ -1,7 +1,7 @@
-import { timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import { getAdminClient } from "../lib/supabaseAdmin.js";
 import { logger } from "../lib/logger.js";
+import { hasValidCronAuthorization } from "../lib/cron-authorization.js";
 import { sendTelegramCampaignMessage } from "../lib/telegram-bot.js";
 import {
   processTelegramCampaignNotifications,
@@ -44,22 +44,14 @@ function parseNotification(value: unknown): TelegramCampaignNotification {
   };
 }
 
-function hasValidCronAuthorization(authorization: string | undefined): boolean {
-  const expected = process.env["CRON_SECRET"];
-  if (!expected || !authorization?.startsWith("Bearer ")) return false;
-  const provided = Buffer.from(authorization.slice(7));
-  const expectedBytes = Buffer.from(expected);
-  return provided.length === expectedBytes.length &&
-    timingSafeEqual(provided, expectedBytes);
-}
-
 router.get("/internal/telegram-campaign-notifications", async (req, res) => {
-  if (!process.env["CRON_SECRET"]) {
+  const cronSecret = process.env["CRON_SECRET"];
+  if (!cronSecret) {
     logger.error("Campaign notification worker is not configured: CRON_SECRET is missing");
     res.status(503).json({ error: "Notification worker is not configured" });
     return;
   }
-  if (!hasValidCronAuthorization(req.headers.authorization)) {
+  if (!hasValidCronAuthorization(req.headers.authorization, cronSecret)) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
