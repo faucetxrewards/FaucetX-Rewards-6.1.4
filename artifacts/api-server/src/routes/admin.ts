@@ -21,7 +21,12 @@ function handleError(res: Response, err: unknown) {
 }
 
 // Fields that are managed by the DB and must not be in the update payload
-const READONLY_FIELDS = new Set(["id", "created_at", "updated_at"]);
+const READONLY_FIELDS = new Set([
+  "id",
+  "created_at",
+  "updated_at",
+  "telegram_channel_min_budget_usd",
+]);
 const DAILY_MISSION_BOOLEAN_SETTINGS = new Set([
   "daily_missions_enabled",
   "daily_channel_visit_enabled",
@@ -592,7 +597,7 @@ router.put("/admin/settings", async (req: Request, res: Response) => {
       "telegram_bot_minimum_cpc_usd",
       "telegram_bot_platform_charge_usd",
       "telegram_channel_default_retention_hours",
-      "telegram_channel_min_budget_usd",
+      "minimum_campaign_budget_usd",
       "telegram_channel_max_budget_usd",
       "telegram_channel_min_participants",
       "telegram_channel_max_participants",
@@ -600,6 +605,13 @@ router.put("/admin/settings", async (req: Request, res: Response) => {
       "telegram_channel_max_retention_hours",
     ];
     if (channelCampaignSettingKeys.some((key) => key in payload)) {
+      if (
+        "minimum_campaign_budget_usd" in payload &&
+        (typeof payload["minimum_campaign_budget_usd"] !== "number" ||
+          !Number.isFinite(payload["minimum_campaign_budget_usd"]))
+      ) {
+        throw Object.assign(new Error("Minimum campaign budget must be a positive USD amount"), { status: 400 });
+      }
       const { data: current, error: settingsError } = await admin
         .from("platform_settings")
         .select(channelCampaignSettingKeys.join(","))

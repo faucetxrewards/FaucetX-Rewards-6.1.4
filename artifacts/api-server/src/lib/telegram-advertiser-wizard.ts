@@ -18,6 +18,8 @@ import {
   telegramAdvertiserDraftLabel,
   telegramAdvertiserReviewKeyboard,
   telegramAdvertiserSummary,
+  insufficientAdvertisingBalanceMessage,
+  minimumCampaignBudgetMessage,
 } from "./telegram-advertiser-format.js";
 import {
   nextTelegramAdvertiserStep,
@@ -28,6 +30,7 @@ import {
   previousTelegramAdvertiserStep,
   skippedTelegramAdvertiserDraft,
   telegramAdvertiserSkipCode,
+  campaignBudgetMeetsMinimum,
 } from "./telegram-advertiser-validation.js";
 import { handleTelegramAdvertiserCampaignCallback as handleCampaignCallback } from "./telegram-advertiser-callback.js";
 import {
@@ -167,7 +170,7 @@ async function sendWizardStep(
       ? "telegram_bot_platform_charge_usd"
       : "telegram_chat_platform_charge_usd";
     const { data: settings, error } = await linked.admin.from("platform_settings")
-      .select(`${minimumKey},${platformChargeKey},telegram_channel_geography_surcharge_usd`)
+      .select("*")
       .eq("id", 1).maybeSingle();
     if (error || !settings) throw new Error("Unable to load final campaign pricing.");
     const advertiserCpc = Number(wizard.draft.cpc_usd);
@@ -180,6 +183,9 @@ async function sendWizardStep(
       ...wizard.draft,
       pricing_breakdown: {
         minimum_cpc_usd: Math.max(0.005, Number(settings[minimumKey as keyof typeof settings])),
+        ...(wizard.campaign_type === "bot"
+          ? {}
+          : { minimum_campaign_budget_usd: Number(settings.minimum_campaign_budget_usd) }),
         advertiser_cpc_usd: advertiserCpc,
         platform_charge_usd: platformCharge,
         participant_reward_usd: advertiserCpc - platformCharge,
@@ -215,14 +221,21 @@ async function promptForStep(
     return `<b>⏱ Membership retention</b>\n\n<i>Choose how long participants must remain members before receiving a reward.</i>\n\nEnter a whole number from <code>${escapeHtml(data.telegram_channel_min_retention_hours)}</code> to <code>${escapeHtml(data.telegram_channel_max_retention_hours)}</code> hours, or tap <b>⏭️ Skip</b> for no retention requirement. Eligible participants can receive a reward only after successful server-side membership verification.`;
   }
   if (wizard.step === "budget_usd") {
+    const minimumKey = wizard.campaign_type === "bot"
+      ? "telegram_channel_min_budget_usd"
+      : "minimum_campaign_budget_usd";
     const { data, error } = await linked.admin.from("platform_settings")
-      .select("telegram_channel_min_budget_usd,telegram_channel_max_budget_usd")
+      .select(`${minimumKey},telegram_channel_max_budget_usd`)
       .eq("id", 1).maybeSingle();
     if (error || !data) throw new Error("Unable to load current Telegram campaign limits.");
     const { data: advertiser, error: advertiserError } = await linked.admin.from("advertisers")
       .select("wallet_balance").eq("id", linked.advertiserId).maybeSingle();
     if (advertiserError || !advertiser) throw new Error("Unable to load your Advertising Balance.");
-    return `<b>💰 Campaign budget</b>\n\n<i>Choose the total budget for this campaign.</i>\n\n<b>Available Advertising Balance:</b> $${escapeHtml(advertiser.wallet_balance)} USD\nEnter an amount from <code>$${escapeHtml(data.telegram_channel_min_budget_usd)}</code> to <code>$${escapeHtml(data.telegram_channel_max_budget_usd)}</code> USD. Funds are reserved from your Advertising Balance after campaign approval.`;
+    const minimumBudget = Number(data[minimumKey as keyof typeof data]);
+    if (!Number.isFinite(minimumBudget) || minimumBudget <= 0) {
+      throw new Error("The current minimum campaign budget is unavailable.");
+    }
+    return `<b>💰 Campaign budget</b>\n\n<i>Choose the total budget for this campaign.</i>\n\n<b>Minimum campaign budget:</b> $${minimumBudget.toFixed(2)} USD\n<b>Available Advertising Balance:</b> $${escapeHtml(advertiser.wallet_balance)} USD\nEnter an amount from <code>$${minimumBudget.toFixed(2)}</code> to <code>$${escapeHtml(data.telegram_channel_max_budget_usd)}</code> USD. Funds are reserved from your Advertising Balance after campaign approval.`;
   }
   if (wizard.step === "cpc_usd") {
     const minimumKey = wizard.campaign_type === "bot"
@@ -407,6 +420,17 @@ async function saveWizard(
       ...(error?.message ? { database_message: error.message } : {}),
       stage: "campaign_progress_save",
     });
+  }
+  if (data.success === false && data.error_code === "minimum_campaign_budget_not_met") {
+    throw Object.assign(new Error("Minimum campaign budget not met"), {
+      budgetValidation: {
+        minimum: Number(data.minimum_campaign_budget_usd),
+        entered: Number(data.entered_budget_usd),
+      },
+    });
+  }
+  if (data.success !== true) {
+    throw new Error("Unable to save campaign progress. Please retry the current step.");
   }
   return { ...wizard, step: String(data.step), draft: isRecord(data.draft) ? data.draft : draft, version: Number(data.version) };
 }
@@ -891,7 +915,37 @@ export async function handleTelegramAdvertiserWizard(
     ...(wizard.step === "retention_hours" ? { retention_required: true } : {}),
   };
   delete draft.admin_verification;
-  wizard = await saveWizard(linked, telegramId, wizard, nextTelegramAdvertiserStep(wizard.campaign_type, wizard.step, draft), draft);
+  if (wizard.step === "budget_usd" && wizard.campaign_type !== "bot") {
+    const { data: settings, error: settingsError } = await linked.admin.from("platform_settings")
+      .select("minimum_campaign_budget_usd")
+      .eq("id", 1)
+      .maybeSingle();
+    const minimum = Number(settings?.minimum_campaign_budget_usd);
+    const entered = Number(result.value);
+    if (settingsError || !settings || !Number.isFinite(minimum) || minimum <= 0) {
+      throw new Error("Unable to load the current minimum campaign budget.");
+    }
+    if (!campaignBudgetMeetsMinimum(entered, minimum)) {
+      await sendTelegramMessage(chatId, minimumCampaignBudgetMessage(minimum, entered), { replyMarkup: controls });
+      return true;
+    }
+  }
+  try {
+    wizard = await saveWizard(linked, telegramId, wizard, nextTelegramAdvertiserStep(wizard.campaign_type, wizard.step, draft), draft);
+  } catch (error) {
+    if (error && typeof error === "object" && "budgetValidation" in error) {
+      const validation = error.budgetValidation;
+      if (isRecord(validation) && Number.isFinite(validation.minimum) && Number.isFinite(validation.entered)) {
+        await sendTelegramMessage(
+          chatId,
+          minimumCampaignBudgetMessage(Number(validation.minimum), Number(validation.entered)),
+          { replyMarkup: controls },
+        );
+        return true;
+      }
+    }
+    throw error;
+  }
   await sendWizardStep(chatId, linked, wizard, "", requestId);
   return true;
 }
@@ -1056,6 +1110,25 @@ export async function handleTelegramAdvertiserWizardCallback(
       ? telegramInternalServiceOptions(submitBody, undefined, requestId)
       : { body: submitBody };
     const { data: result, error: submitError } = await linked.admin.functions.invoke(functionName, invokeOptions);
+    if (!submitError && isRecord(result) && result.success === false) {
+      let businessMessage: string | null = null;
+      if (result.error_code === "minimum_campaign_budget_not_met") {
+        const minimum = Number(result.minimum_campaign_budget_usd);
+        const entered = Number(result.entered_budget_usd);
+        if (Number.isFinite(minimum) && minimum > 0 && Number.isFinite(entered) && entered >= 0) {
+          businessMessage = minimumCampaignBudgetMessage(minimum, entered);
+        }
+      } else if (result.error_code === "insufficient_advertising_balance") {
+        businessMessage = insufficientAdvertisingBalanceMessage(
+          Number(result.required_campaign_budget_usd),
+          Number(result.available_advertising_balance_usd),
+        );
+      }
+      if (businessMessage) {
+        await sendTelegramMessage(chat.id, businessMessage, stepMarkup(wizard));
+        return true;
+      }
+    }
     if (submitError || !isRecord(result) || result.success !== true ||
         typeof result.task_id !== "string" || typeof result.status !== "string" ||
         result.campaign_type !== wizard.campaign_type ||
@@ -1091,6 +1164,15 @@ export async function handleTelegramAdvertiserWizardCallback(
       p_wizard_id: wizard.id,
       p_expected_version: wizard.version,
     });
+    if (!saveError && isRecord(saved) && saved.success === false &&
+        saved.error_code === "minimum_campaign_budget_not_met") {
+      const minimum = Number(saved.minimum_campaign_budget_usd);
+      const entered = Number(saved.entered_budget_usd);
+      if (Number.isFinite(minimum) && minimum > 0 && Number.isFinite(entered) && entered >= 0) {
+        await sendTelegramMessage(chat.id, minimumCampaignBudgetMessage(minimum, entered), stepMarkup(wizard));
+        return true;
+      }
+    }
     if (saveError || !isRecord(saved) || saved.success !== true) {
       await sendTelegramMessage(chat.id, "<b>⚠️ Draft could not be saved</b>\n\n<i>Your campaign remains open. Please retry from the latest review.</i>", stepMarkup(wizard));
       return true;

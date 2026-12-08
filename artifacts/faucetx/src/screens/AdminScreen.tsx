@@ -726,7 +726,7 @@ function EconomyTab() {
         {field('telegram_channel_geography_surcharge_usd', 'Geography Surcharge / Subscriber (USD)', { step: 0.00001, min: 0 })}
         <p className="text-xs text-muted">Participant reward = advertiser CPC − platform charge. Targeted campaign cost = advertiser CPC + geography surcharge.</p>
         {field('telegram_channel_default_retention_hours', 'Default Member Retention (hours)', { step: 1, min: 1 })}
-        {field('telegram_channel_min_budget_usd', 'Minimum Campaign Budget (USD)', { step: 0.00001, min: 0.00001 })}
+        {field('minimum_campaign_budget_usd', 'Minimum Campaign Budget (USD)', { step: 0.00000001, min: 0.00000001 })}
         {field('telegram_channel_max_budget_usd', 'Maximum Campaign Budget (USD)', { step: 0.01, min: 0.01 })}
         {field('telegram_channel_min_participants', 'Minimum Participants', { step: 1, min: 1 })}
         {field('telegram_channel_max_participants', 'Maximum Participants', { step: 1, min: 1 })}
