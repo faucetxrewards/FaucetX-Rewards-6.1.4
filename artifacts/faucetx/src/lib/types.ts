@@ -504,6 +504,7 @@ export interface PlatformSettings {
   telegram_bot_platform_charge_usd: number;
   telegram_channel_default_retention_hours: number;
   minimum_campaign_budget_usd: number;
+  bot_admin_mode: boolean;
   telegram_channel_min_budget_usd: number;
   telegram_channel_max_budget_usd: number;
   telegram_channel_min_participants: number;

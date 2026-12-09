@@ -660,6 +660,9 @@ router.put("/admin/settings", async (req: Request, res: Response) => {
         );
       }
     }
+    if ("bot_admin_mode" in payload && typeof payload["bot_admin_mode"] !== "boolean") {
+      throw Object.assign(new Error("bot_admin_mode must be a boolean"), { status: 400 });
+    }
     if ("daily_follow_signup_window_days" in payload) {
       const value = payload["daily_follow_signup_window_days"];
       if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 30) {

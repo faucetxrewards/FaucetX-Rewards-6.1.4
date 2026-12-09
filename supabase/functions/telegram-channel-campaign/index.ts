@@ -218,7 +218,17 @@ async function requireInternalService(req: Request) {
   }
 }
 
-async function telegramWizardIdentity(telegramId: number) {
+async function telegramWizardIdentity(telegramId: number): Promise<{
+  profileId: string;
+  advertiserId: string;
+  adminTest: false;
+}>;
+async function telegramWizardIdentity(telegramId: number, allowAdminTest: true): Promise<{
+  profileId: string;
+  advertiserId: string | null;
+  adminTest: boolean;
+}>;
+async function telegramWizardIdentity(telegramId: number, allowAdminTest = false) {
   const { data: profile, error: profileError } = await supabase.from("profiles")
     .select("id").eq("telegram_id", telegramId).maybeSingle();
   if (profileError) throw Object.assign(new Error(profileError.message), {
@@ -236,10 +246,37 @@ async function telegramWizardIdentity(telegramId: number) {
     database_message: advertiserError.message,
     stage: "advertiser_lookup",
   });
-  if (!advertiser || advertiser.status !== "active") {
+  let adminTest = false;
+  if (allowAdminTest) {
+    const { data: adminState, error: adminStateError } = await supabase.rpc(
+      "telegram_bot_admin_state_for_user",
+      { p_telegram_user_id: telegramId },
+    );
+    if (adminStateError || !adminState || typeof adminState !== "object" ||
+        Array.isArray(adminState) ||
+        typeof adminState["is_primary"] !== "boolean" ||
+        typeof adminState["mode_enabled"] !== "boolean") {
+      throw Object.assign(new Error("Unable to verify Bot Admin Mode for campaign verification."), {
+        stage: "bot_admin_authorization",
+      });
+    }
+    adminTest = adminState["is_primary"] && adminState["mode_enabled"];
+  }
+  if ((!advertiser || advertiser.status !== "active") && !adminTest) {
     throw Object.assign(new Error("An active advertiser account is required."), { status: 403 });
   }
-  return { profileId: profile.id as string, advertiserId: advertiser.id as string };
+  if (allowAdminTest) {
+    return {
+      profileId: profile.id as string,
+      advertiserId: advertiser?.status === "active" ? advertiser.id as string : null,
+      adminTest,
+    };
+  }
+  return {
+    profileId: profile.id as string,
+    advertiserId: advertiser!.id as string,
+    adminTest: false,
+  };
 }
 
 async function verifyTelegramWizardAdmin(req: Request, body: JsonObject): Promise<Response> {
@@ -249,16 +286,17 @@ async function verifyTelegramWizardAdmin(req: Request, body: JsonObject): Promis
   if (!Number.isSafeInteger(telegramId) || telegramId <= 0 || !wizardId) {
     return json({ success: false, error: "Telegram identity and campaign draft are required." }, 400);
   }
-  const identity = await telegramWizardIdentity(telegramId);
+  const identity = await telegramWizardIdentity(telegramId, true);
   const { data: wizard, error } = await supabase.from("telegram_advertiser_wizards")
-    .select("id,campaign_type,draft,status,step,version,expires_at")
+    .select("id,campaign_type,draft,status,step,version,expires_at,admin_test_mode")
     .eq("id", wizardId)
     .eq("profile_id", identity.profileId)
     .eq("telegram_user_id", telegramId)
     .eq("status", "collecting")
     .maybeSingle();
   if (error) throw new Error("Unable to load campaign draft.");
-  if (!wizard || new Date(wizard.expires_at).getTime() <= Date.now() ||
+  if (!wizard || Boolean(wizard.admin_test_mode) !== identity.adminTest ||
+      new Date(wizard.expires_at).getTime() <= Date.now() ||
       !["channel", "group"].includes(wizard.campaign_type) ||
       wizard.step !== "verify_admin" || !wizard.draft || typeof wizard.draft !== "object") {
     return json({ success: false, error: "This channel or group draft is not awaiting administrator verification." }, 409);

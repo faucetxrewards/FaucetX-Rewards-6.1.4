@@ -734,6 +734,16 @@ function EconomyTab() {
         {field('telegram_channel_max_retention_hours', 'Maximum Selected Retention (hours)', { step: 1, min: 1 })}
       </Section>
 
+      <Section id="telegram-bot-admin-mode" title="Telegram Bot Administration" icon={Send}>
+        <p className="text-xs leading-5 text-muted">
+          When enabled, the primary administrator receives admin privileges inside the Telegram bot and can test advertiser campaigns without advertising balance or minimum-budget restrictions. When disabled, the administrator's bot account behaves like a normal user.
+        </p>
+        {field('bot_admin_mode', 'Bot Admin Mode', { type: 'toggle' })}
+        <p className="text-xs text-muted">
+          Current state: <strong className="text-white">{draft.bot_admin_mode ? 'ON' : 'OFF'}</strong>
+        </p>
+      </Section>
+
       <Section id="telegram-bot-pricing" title="Telegram Bot Campaigns" icon={Send}>
         <p className="text-xs leading-5 text-muted">
           Bot campaign pricing is independent from Channel and Group pricing. The platform charge must be less than the minimum CPC so each verified participant receives a positive reward.
